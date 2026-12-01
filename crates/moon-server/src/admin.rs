@@ -67,7 +67,7 @@ pub struct Admin {
     creds: Mutex<Option<Credentials>>,
     setup_token: Mutex<Option<String>>,
     sessions: Mutex<HashMap<String, Instant>>,
-    failures: Mutex<(u32, Instant)>,
+    attempts: Mutex<Attempts>,
     /// Token of the local 2moon app (see `write_local_access`).
     local_token: String,
 }
@@ -87,7 +87,7 @@ impl Admin {
             None
         };
         let local_token = hex::encode(crypto::random_bytes::<32>());
-        Arc::new(Self { host, path, creds: Mutex::new(creds), setup_token: Mutex::new(setup_token), sessions: Mutex::new(HashMap::new()), failures: Mutex::new((0, Instant::now())), local_token })
+        Arc::new(Self { host, path, creds: Mutex::new(creds), setup_token: Mutex::new(setup_token), sessions: Mutex::new(HashMap::new()), attempts: Mutex::new(Attempts::default()), local_token })
     }
 
     /// Let the 2moon app of this computer reach the API: `local-admin.json` (owner only)
@@ -167,22 +167,43 @@ impl Admin {
         None
     }
 
-    /// Returns false if login attempts are currently locked out.
-    async fn throttle_failure(&self) {
-        let wait = {
-            let mut f = self.failures.lock().unwrap();
-            if f.1.elapsed() > Duration::from_secs(300) {
-                *f = (0, Instant::now());
-            }
-            f.0 += 1;
-            f.0
-        };
-        tokio::time::sleep(Duration::from_secs(wait.min(10) as u64)).await;
+    /// Counts a password or token attempt before it is checked; None when locked out.
+    fn begin_attempt(&self) -> Option<u32> {
+        self.attempts.lock().unwrap().begin(Instant::now())
     }
 
-    fn locked_out(&self) -> bool {
-        let f = self.failures.lock().unwrap();
-        f.0 >= 10 && f.1.elapsed() < Duration::from_secs(300)
+    /// A failed attempt (`n` from [`Self::begin_attempt`]): wait longer each time.
+    async fn throttle_failure(&self, n: u32) {
+        tokio::time::sleep(Duration::from_secs(n.min(10) as u64)).await;
+    }
+}
+
+/// Password and setup token attempts: at most `MAX_ATTEMPTS` per 5 minutes until one
+/// succeeds. Each one is counted before the check, so parallel requests cannot try
+/// more than that while the first ones are still being checked.
+#[derive(Default)]
+struct Attempts {
+    count: u32,
+    since: Option<Instant>,
+}
+
+const MAX_ATTEMPTS: u32 = 10;
+const ATTEMPT_WINDOW: Duration = Duration::from_secs(300);
+
+impl Attempts {
+    fn begin(&mut self, now: Instant) -> Option<u32> {
+        if self.since.is_none_or(|t| now.duration_since(t) > ATTEMPT_WINDOW) {
+            *self = Attempts { count: 0, since: Some(now) };
+        }
+        if self.count >= MAX_ATTEMPTS {
+            return None;
+        }
+        self.count += 1;
+        Some(self.count)
+    }
+
+    fn succeeded(&mut self) {
+        *self = Attempts::default();
     }
 }
 
@@ -294,9 +315,11 @@ async fn handle(admin: Arc<Admin>, req: Request<Incoming>, peer: SocketAddr) -> 
             let Some(b) = body_json(req).await else { return js(StatusCode::BAD_REQUEST, json!({"error": "requête invalide"})) };
             // From the host itself no token is needed: whoever sits there owns it.
             let local = peer.ip().to_canonical().is_loopback();
+            let attempt = if local { Some(0) } else { admin.begin_attempt() };
+            let Some(attempt) = attempt else { return js(StatusCode::TOO_MANY_REQUESTS, json!({"error": "trop d'échecs, réessayez dans 5 minutes"})) };
             let token_ok = local || admin.setup_token.lock().unwrap().as_deref().map(|t| ct_eq(t.as_bytes(), s(&b, "token").trim().as_bytes())).unwrap_or(false);
             if !token_ok {
-                admin.throttle_failure().await;
+                admin.throttle_failure(attempt).await;
                 return js(StatusCode::UNAUTHORIZED, json!({"error": "jeton de configuration incorrect (voir le journal du serveur)"}));
             }
             let (user, pass) = (s(&b, "user"), s(&b, "password"));
@@ -311,18 +334,20 @@ async fn handle(admin: Arc<Admin>, req: Request<Incoming>, peer: SocketAddr) -> 
             return with_cookie(js(StatusCode::OK, json!({"ok": true})), &t, SESSION_TTL.as_secs());
         }
         (Method::POST, "/api/login") => {
-            if admin.locked_out() {
-                return js(StatusCode::TOO_MANY_REQUESTS, json!({"error": "trop d'échecs, réessayez dans 5 minutes"}));
-            }
             let Some(b) = body_json(req).await else { return js(StatusCode::BAD_REQUEST, json!({"error": "requête invalide"})) };
-            if admin.check_password(&s(&b, "user"), &s(&b, "password")) {
-                *admin.failures.lock().unwrap() = (0, Instant::now());
+            let Some(attempt) = admin.begin_attempt() else { return js(StatusCode::TOO_MANY_REQUESTS, json!({"error": "trop d'échecs, réessayez dans 5 minutes"})) };
+            let (user, password) = (s(&b, "user"), s(&b, "password"));
+            let a2 = admin.clone();
+            // PBKDF2 takes a while: off the async workers.
+            let ok = tokio::task::spawn_blocking(move || a2.check_password(&user, &password)).await.unwrap_or(false);
+            if ok {
+                admin.attempts.lock().unwrap().succeeded();
                 let t = admin.new_session();
                 info!("admin login from {}", peer.ip());
                 return with_cookie(js(StatusCode::OK, json!({"ok": true})), &t, SESSION_TTL.as_secs());
             }
             warn!("failed admin login from {}", peer.ip());
-            admin.throttle_failure().await;
+            admin.throttle_failure(attempt).await;
             return js(StatusCode::UNAUTHORIZED, json!({"error": "identifiants incorrects"}));
         }
         _ => {}
@@ -485,10 +510,12 @@ async fn handle(admin: Arc<Admin>, req: Request<Incoming>, peer: SocketAddr) -> 
         (Method::POST, "/api/password") => {
             let Some(b) = body_json(req).await else { return js(StatusCode::BAD_REQUEST, json!({"error": "requête invalide"})) };
             let user = admin.creds.lock().unwrap().as_ref().map(|c| c.user.clone()).unwrap_or_default();
+            let Some(attempt) = admin.begin_attempt() else { return js(StatusCode::TOO_MANY_REQUESTS, json!({"error": "trop d'échecs, réessayez dans 5 minutes"})) };
             if !admin.check_password(&user, &s(&b, "current")) {
-                admin.throttle_failure().await;
+                admin.throttle_failure(attempt).await;
                 return js(StatusCode::UNAUTHORIZED, json!({"error": "mot de passe actuel incorrect"}));
             }
+            admin.attempts.lock().unwrap().succeeded();
             let new = s(&b, "new");
             if new.chars().count() < 8 {
                 return js(StatusCode::BAD_REQUEST, json!({"error": "8 caractères minimum"}));
@@ -501,5 +528,27 @@ async fn handle(admin: Arc<Admin>, req: Request<Incoming>, peer: SocketAddr) -> 
             js(StatusCode::OK, json!({"ok": true}))
         }
         _ => js(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempts_are_counted_before_the_check_and_locked_out() {
+        let t0 = Instant::now();
+        let mut a = Attempts::default();
+        // Ten requests in flight at once all get a number; the eleventh is refused.
+        for i in 1..=MAX_ATTEMPTS {
+            assert_eq!(a.begin(t0), Some(i));
+        }
+        assert_eq!(a.begin(t0), None);
+        assert_eq!(a.begin(t0 + Duration::from_secs(299)), None);
+        // After the window, counting starts again.
+        assert_eq!(a.begin(t0 + ATTEMPT_WINDOW + Duration::from_secs(1)), Some(1));
+        // A success clears the count.
+        a.succeeded();
+        assert_eq!(a.begin(t0), Some(1));
     }
 }

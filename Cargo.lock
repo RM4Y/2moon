@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "moon-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "moon-media"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "moon-proto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "moon-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "moon-tunnel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytes",

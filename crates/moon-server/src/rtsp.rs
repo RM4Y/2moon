@@ -1,16 +1,21 @@
 //! RTSP negotiation server (OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY).
 
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use moon_proto::rtsp::{enc, sdp_attributes, Message};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
-use crate::state::Host;
+use crate::state::{Host, LaunchSession};
 use crate::stream::StreamParams;
 
 const SESSION_ID: &str = "DEADBEEFCAFE";
+/// A request must arrive within this time, and fit in this many bytes.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REQUEST: usize = 1 << 20;
 
 pub async fn run(host: Arc<Host>) -> Result<()> {
     let l = crate::state::listen_any(host.cfg.rtsp_port).await?;
@@ -20,23 +25,37 @@ pub async fn run(host: Arc<Host>) -> Result<()> {
         let _ = sock.set_nodelay(true);
         let host = host.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection(host, sock).await {
+            if let Err(e) = connection(host, sock, Some(peer.ip())).await {
                 debug!("RTSP connection {peer}: {e:#}");
             }
         });
     }
 }
 
-/// One RTSP request on `sock` (a TCP connection, or a stream of the remote access tunnel).
-pub async fn connection(host: Arc<Host>, mut sock: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> Result<()> {
+/// Whether a plain (unencrypted) RTSP request may touch `session`: never when the
+/// client was told to encrypt (anyone could otherwise read the ping secret or change
+/// the stream), and only from the client's address otherwise (`peer`: None through
+/// the remote access tunnel, whose clients all encrypt).
+fn plain_allowed(session: &LaunchSession, peer: Option<IpAddr>) -> bool {
+    let canonical = |ip: IpAddr| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    !session.rtsp_encrypted && peer.is_none_or(|p| canonical(p) == canonical(session.client_ip))
+}
+
+/// One RTSP request on `sock` (a TCP connection from `peer`, or a stream of the
+/// remote access tunnel: `peer` None).
+pub async fn connection(host: Arc<Host>, mut sock: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, peer: Option<IpAddr>) -> Result<()> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
-        let n = sock.read(&mut tmp).await?;
+        let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut tmp)).await.map_err(|_| anyhow::anyhow!("RTSP request too slow"))??;
         if n == 0 {
             return Ok(());
         }
         buf.extend_from_slice(&tmp[..n]);
+        anyhow::ensure!(buf.len() <= MAX_REQUEST, "RTSP request too large");
         if enc::is_encrypted(&buf) {
             let Some(sess) = host.current_session() else { return Ok(()) };
             let Some((seq, plain, _)) = enc::open(&sess.rikey, &buf, false).map_err(|e| anyhow::anyhow!(e))? else { continue };
@@ -49,6 +68,13 @@ pub async fn connection(host: Arc<Host>, mut sock: impl tokio::io::AsyncRead + t
             return Ok(());
         }
         if let Some((req, _)) = Message::parse(&buf).map_err(|e| anyhow::anyhow!(e))? {
+            if let Some(sess) = host.current_session().filter(|s| !plain_allowed(s, peer)) {
+                warn!("plain RTSP {} refused from {}: the session expects {}", req.method().unwrap_or("?"), peer.map_or("the remote access tunnel".into(), |p| p.to_string()), if sess.rtsp_encrypted { "encrypted RTSP" } else { "its client's address" });
+                let r = Message::response(403, "Forbidden").header("CSeq", req.cseq().unwrap_or(0));
+                sock.write_all(&r.encode()).await?;
+                sock.shutdown().await?;
+                return Ok(());
+            }
             let resp = handle(&host, &req);
             sock.write_all(&resp.encode()).await?;
             // Clients read the response until the connection closes: one request per connection.
@@ -158,5 +184,27 @@ fn handle(host: &Host, req: &Message) -> Message {
             ok()
         }
         _ => Message::response(501, "Not Implemented").header("CSeq", cseq),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(encrypted: bool) -> LaunchSession {
+        LaunchSession { app_id: 1, width: 1920, height: 1080, fps: 60, rikey: [0; 16], rikeyid: 0, client_ip: [192, 168, 1, 20].into(), ss_ping_payload: [b'a'; 16], control_connect_data: 7, rtsp_encrypted: encrypted, mirror_host_screen: false }
+    }
+
+    #[test]
+    fn plain_rtsp_only_for_legacy_clients_from_their_address() {
+        let client: IpAddr = [192, 168, 1, 20].into();
+        let other: IpAddr = [192, 168, 1, 66].into();
+        // The session negotiated encrypted RTSP: plain requests are refused, whoever sends them.
+        assert!(!plain_allowed(&session(true), Some(client)));
+        assert!(!plain_allowed(&session(true), None));
+        // Legacy client: from its address only (IPv4-mapped IPv6 included).
+        assert!(plain_allowed(&session(false), Some(client)));
+        assert!(plain_allowed(&session(false), Some("::ffff:192.168.1.20".parse().unwrap())));
+        assert!(!plain_allowed(&session(false), Some(other)));
     }
 }

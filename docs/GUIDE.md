@@ -78,7 +78,7 @@ journalctl --user -u 2moon-server -f      # stats vidéo toutes les 5 s (fps, d�
 ```
 
 **Appairage** : quand un client demande à s'appairer, tapez le PIN affiché par le
-client dans la console de l'hôte, ou `curl 'http://127.0.0.1:47989/pin?pin=1234'`.
+client dans la console de l'hôte, ou `curl -X POST -H 'X-2moon: 1' 'http://127.0.0.1:47989/pin?pin=1234'`.
 
 **Panneau d'administration web** : `http://127.0.0.1:47990/` sur l'hôte, ou
 `http://<hôte>:47990/` depuis le réseau local (port de base + 1,

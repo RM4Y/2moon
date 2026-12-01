@@ -42,6 +42,10 @@ pub struct LaunchSession {
     pub client_ip: std::net::IpAddr,
     pub ss_ping_payload: [u8; 16],
     pub control_connect_data: u32,
+    /// The client was told to use encrypted RTSP (`rtspenc://`): plain RTSP, legacy
+    /// pings and control connections without the connect data are then refused, as
+    /// they would let anyone on the network take over the stream.
+    pub rtsp_encrypted: bool,
     /// 2moon clients: the host's screen mirrors the stream's display (macOS virtual
     /// display); otherwise it keeps its resolution.
     pub mirror_host_screen: bool,
@@ -424,6 +428,7 @@ impl Host {
             sockets: self.sockets.clone(),
             ping_payload: session.ss_ping_payload,
             client_ip: session.client_ip,
+            legacy_ping: !session.rtsp_encrypted,
             rikey: session.rikey,
             rikeyid: session.rikeyid,
             video,

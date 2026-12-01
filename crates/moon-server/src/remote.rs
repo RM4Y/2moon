@@ -94,7 +94,7 @@ impl moon_tunnel::TcpService for Services {
             tokio::spawn(crate::http::serve_tls(host, self.tls.clone(), io, via));
         } else if port == c.rtsp_port || port == STD_HTTP + 21 {
             tokio::spawn(async move {
-                if let Err(e) = crate::rtsp::connection(host, io).await {
+                if let Err(e) = crate::rtsp::connection(host, io, None).await {
                     tracing::debug!("RTSP (remote access): {e:#}");
                 }
             });

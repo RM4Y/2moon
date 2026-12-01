@@ -142,8 +142,16 @@ impl StreamSockets {
     }
 }
 
-/// Listen for pings carrying our payload (or legacy "PING") and record the sender.
-fn ping_listener(sock: UdpSocket, payload: [u8; 16], client_ip: std::net::IpAddr, peer: Arc<Peer>, stop: Arc<AtomicBool>) {
+/// A ping that tells where to send the stream: one carrying the session's secret
+/// payload, or a legacy "PING" from the client's address (`legacy`: only for clients
+/// that were not given the payload over encrypted RTSP; otherwise anyone sharing that
+/// address, such as remote access peers, could take the stream).
+fn ping_ok(data: &[u8], payload: &[u8; 16], from_ip: std::net::IpAddr, client_ip: std::net::IpAddr, legacy: bool) -> bool {
+    (data.len() >= 16 && data[..16] == payload[..]) || (legacy && data == b"PING" && from_ip == client_ip)
+}
+
+/// Listen for pings (see [`ping_ok`]) and record the sender.
+fn ping_listener(sock: UdpSocket, payload: [u8; 16], client_ip: std::net::IpAddr, legacy: bool, peer: Arc<Peer>, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 1500];
     while !stop.load(Ordering::Relaxed) {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
@@ -151,8 +159,7 @@ fn ping_listener(sock: UdpSocket, payload: [u8; 16], client_ip: std::net::IpAddr
             std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(from.ip()),
             ip => ip,
         };
-        let ok = (n >= 16 && buf[..16] == payload) || (n == 4 && &buf[..4] == b"PING" && from_ip == client_ip);
-        if ok {
+        if ping_ok(&buf[..n], &payload, from_ip, client_ip, legacy) {
             peer.set(from);
         } else {
             debug!("ignoring {n}-byte datagram from {from}");
@@ -165,6 +172,8 @@ pub struct StartArgs {
     pub sockets: Arc<StreamSockets>,
     pub ping_payload: [u8; 16],
     pub client_ip: std::net::IpAddr,
+    /// Accept legacy "PING"s (clients without encrypted RTSP).
+    pub legacy_ping: bool,
     pub rikey: [u8; 16],
     pub rikeyid: u32,
     pub video: Box<dyn VideoSource>,
@@ -203,8 +212,8 @@ pub fn start(a: StartArgs) -> Result<StreamHandle> {
 
     for (sock, peer, name) in [(&a.sockets.video, vpeer.clone(), "video-ping"), (&a.sockets.audio, apeer.clone(), "audio-ping")] {
         let s = sock.try_clone()?;
-        let (payload, ip, stop) = (a.ping_payload, a.client_ip, stop.clone());
-        threads.push(std::thread::Builder::new().name(name.into()).spawn(move || ping_listener(s, payload, ip, peer, stop))?);
+        let (payload, ip, legacy, stop) = (a.ping_payload, a.client_ip, a.legacy_ping, stop.clone());
+        threads.push(std::thread::Builder::new().name(name.into()).spawn(move || ping_listener(s, payload, ip, legacy, peer, stop))?);
     }
 
     {
@@ -615,5 +624,23 @@ mod grid_tests {
         let after: Vec<f64> = enc.iter().copied().filter(|&t| t >= 2000.0).collect();
         let min_gap = after.windows(2).map(|w| w[1] - w[0]).fold(f64::MAX, f64::min);
         assert!(min_gap >= 10.0, "encodes {min_gap} ms apart after the pause");
+    }
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::ping_ok;
+
+    #[test]
+    fn legacy_ping_only_when_allowed() {
+        let payload = *b"ABCDEFGHIJKLMNOP";
+        let (client, other): (std::net::IpAddr, std::net::IpAddr) = ([127, 0, 0, 1].into(), [10, 0, 0, 9].into());
+        // The secret payload works from anywhere (the client may be behind NAT).
+        assert!(ping_ok(b"ABCDEFGHIJKLMNOP", &payload, other, client, false));
+        assert!(!ping_ok(b"ABCDEFGHIJKLMNOX", &payload, client, client, false));
+        // Legacy "PING": from the client's address, and only for legacy sessions.
+        assert!(ping_ok(b"PING", &payload, client, client, true));
+        assert!(!ping_ok(b"PING", &payload, other, client, true));
+        assert!(!ping_ok(b"PING", &payload, client, client, false));
     }
 }

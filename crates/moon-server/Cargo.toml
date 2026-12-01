@@ -1,6 +1,6 @@
 [package]
 name = "moon-server"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 
 [dependencies]
@@ -15,9 +15,9 @@ if-addrs = "0.15.0"
 libc = "0.2.191"
 libloading = "0.9.1"
 mdns-sd = "0.22.0"
-moon-media = { version = "1.0.0", path = "../moon-media" }
-moon-proto = { version = "1.0.0", path = "../moon-proto" }
-moon-tunnel = { version = "1.0.0", path = "../moon-tunnel" }
+moon-media = { version = "1.0.1", path = "../moon-media" }
+moon-proto = { version = "1.0.1", path = "../moon-proto" }
+moon-tunnel = { version = "1.0.1", path = "../moon-tunnel" }
 pbkdf2 = "0.12"
 rand = "0.8"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }

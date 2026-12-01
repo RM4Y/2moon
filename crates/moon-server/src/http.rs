@@ -209,6 +209,11 @@ async fn handle(host: Arc<Host>, req: Request<Incoming>, mut ctx: Ctx) -> Respon
             }
         },
         "/pin" if !ctx.https && !ctx.tunnel && ctx.peer.ip().to_canonical().is_loopback() => {
+            let header = req.headers().get("x-2moon").is_some_and(|v| v.as_bytes() == b"1");
+            if !pin_request_ok(req.method() == hyper::Method::POST, header, ctx.host_name.as_deref()) {
+                warn!("PIN refused: it must come from this computer as a POST with the X-2moon header (a web page cannot send it)");
+                return reply(StatusCode::FORBIDDEN, "use: curl -X POST -H 'X-2moon: 1' 'http://127.0.0.1:PORT/pin?pin=XXXX'\n".into());
+            }
             let n = host.submit_pin(q.get("pin").map(|s| s.as_str()).unwrap_or(""));
             reply(StatusCode::OK, format!("{n} pairing request(s) received the PIN\n"))
         }
@@ -284,6 +289,13 @@ async fn handle(host: Arc<Host>, req: Request<Incoming>, mut ctx: Ctx) -> Respon
     }
 }
 
+/// The local PIN entry accepts what a web page open on this computer cannot send: a
+/// POST with a custom header (no CORS here, so the browser refuses it cross-site) to
+/// a loopback name (a DNS-rebound site would send its own name).
+fn pin_request_ok(post: bool, header: bool, host_name: Option<&str>) -> bool {
+    post && header && matches!(host_name, Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
 fn server_info(host: &Host, ctx: &Ctx, paired: bool) -> xml::Response {
     let session = host.current_session();
     let local_ip = ctx.local.map(|a| canonical_ip(a.ip()).to_string()).unwrap_or_default();
@@ -341,11 +353,17 @@ async fn pair(host: &Arc<Host>, q: &HashMap<String, String>, ctx: &Ctx) -> Resul
             Some(p) => p.clone(),
             None => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                host.pin_waiters.lock().unwrap().push(tx);
+                {
+                    // Each request waits up to 2 minutes for the PIN: a flood would pile up.
+                    let mut w = host.pin_waiters.lock().unwrap();
+                    w.retain(|t| !t.is_closed());
+                    anyhow::ensure!(w.len() < MAX_PENDING_PAIRINGS, "too many pairing requests waiting for a PIN");
+                    w.push(tx);
+                }
                 let from = if ctx.tunnel { "accès à distance".to_string() } else { ctx.peer.ip().to_string() };
                 host.pending_requests.lock().unwrap().push((name.clone(), from.clone()));
                 info!(
-                    "Pairing request from '{name}' ({from}). Type the PIN shown on the client in this console, or run: curl 'http://127.0.0.1:{}/pin?pin=XXXX'",
+                    "Pairing request from '{name}' ({from}). Type the PIN shown on the client in this console, or run: curl -X POST -H 'X-2moon: 1' 'http://127.0.0.1:{}/pin?pin=XXXX'",
                     host.cfg.http_port
                 );
                 let r = tokio::time::timeout(Duration::from_secs(120), rx).await;
@@ -402,6 +420,8 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
     }
     let rikey: [u8; 16] = hex_param(q, "rikey")?.try_into().map_err(|_| anyhow::anyhow!("rikey must be 16 bytes"))?;
     let rikeyid: i64 = q.get("rikeyid").context("missing rikeyid")?.parse()?;
+    // Clients announcing `corever` support encrypted RTSP; use it unless disabled.
+    let rtsp_encrypted = q.contains_key("corever") && std::env::var_os("MOON_NO_RTSPENC").is_none();
     let session = LaunchSession {
         app_id,
         width,
@@ -412,6 +432,7 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
         client_ip: canonical_ip(ctx.peer.ip()),
         ss_ping_payload: rand_alnum16(),
         control_connect_data: rand::random(),
+        rtsp_encrypted,
         mirror_host_screen: q.get("2moonMirror").is_some_and(|v| v == "1"),
     };
     // 2moon clients: their screen's scale, so the virtual display matches it.
@@ -422,8 +443,7 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
         host.apps.start(app_id);
     }
     let local = ctx.local.map(|a| canonical_ip(a.ip())).unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    // Clients announcing `corever` support encrypted RTSP; use it unless disabled.
-    let scheme = if q.contains_key("corever") && std::env::var_os("MOON_NO_RTSPENC").is_none() { "rtspenc" } else { "rtsp" };
+    let scheme = if rtsp_encrypted { "rtspenc" } else { "rtsp" };
     // The address the client reached us at (behind NAT, not `local`).
     // Clients up to 0.5.1 connect RTSP to it; newer ones only read the port.
     let url = match (&ctx.host_name, local) {
@@ -435,10 +455,30 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
     Ok(if resume { r.field("resume", 1) } else { r.field("gamesession", 1) }.field("sessionUrl0", url))
 }
 
+/// Pairing requests waiting for their PIN at the same time.
+const MAX_PENDING_PAIRINGS: usize = 8;
+
 fn rand_alnum16() -> [u8; 16] {
     const CH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let r: [u8; 16] = crypto::random_bytes();
     r.map(|b| CH[b as usize % CH.len()])
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::pin_request_ok;
+
+    #[test]
+    fn local_pin_needs_post_header_and_loopback_name() {
+        assert!(pin_request_ok(true, true, Some("127.0.0.1")));
+        assert!(pin_request_ok(true, true, Some("localhost")));
+        assert!(pin_request_ok(true, true, Some("[::1]")));
+        // What a web page can send: a GET (img, link), a POST without the header, or a rebound name.
+        assert!(!pin_request_ok(false, true, Some("127.0.0.1")));
+        assert!(!pin_request_ok(true, false, Some("127.0.0.1")));
+        assert!(!pin_request_ok(true, true, Some("evil.example.com")));
+        assert!(!pin_request_ok(true, true, None));
+    }
 }
 
 #[cfg(test)]

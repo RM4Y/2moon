@@ -56,8 +56,8 @@ fn run(host: Arc<Host>, sock: std::net::UdpSocket, make_injector: Box<dyn Fn() -
                         enet_host.peer_mut(pid).disconnect(0);
                         continue;
                     };
-                    if data != 0 && data != session.control_connect_data {
-                        warn!("control connect data mismatch ({data} != {}); rejecting", session.control_connect_data);
+                    if !connect_data_ok(data, session.control_connect_data, session.rtsp_encrypted) {
+                        warn!("control connection with wrong connect data ({data}); rejecting (the current client stays connected)");
                         enet_host.peer_mut(pid).disconnect(0);
                         continue;
                     }
@@ -150,6 +150,28 @@ fn run(host: Arc<Host>, sock: std::net::UdpSocket, make_injector: Box<dyn Fn() -
         }
         enet_host.flush();
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The connect data of a control connection: the one given in the RTSP SETUP reply.
+/// Legacy clients may send 0; clients that got it over encrypted RTSP must send it,
+/// so that nobody else can connect and push the real client out.
+fn connect_data_ok(data: u32, expected: u32, required: bool) -> bool {
+    data == expected || (!required && data == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_data_ok;
+
+    #[test]
+    fn connect_data_required_after_encrypted_rtsp() {
+        assert!(connect_data_ok(42, 42, true));
+        assert!(!connect_data_ok(0, 42, true));
+        assert!(!connect_data_ok(41, 42, true));
+        // Legacy clients may still send 0.
+        assert!(connect_data_ok(0, 42, false));
+        assert!(!connect_data_ok(41, 42, false));
     }
 }
 

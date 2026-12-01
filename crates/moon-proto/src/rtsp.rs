@@ -113,7 +113,13 @@ impl Message {
             }
         }
         let mut m = Self { start, headers, body: vec![] };
-        let len: usize = m.get("Content-Length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let len = match m.get("Content-Length") {
+            Some(v) => v.trim().parse::<usize>().map_err(|_| "bad Content-Length")?,
+            None => 0,
+        };
+        if len > MAX_BODY {
+            return Err("body too large");
+        }
         let total = hdr_end + 4 + len;
         if buf.len() < total {
             return Ok(None);
@@ -122,6 +128,9 @@ impl Message {
         Ok(Some((m, total)))
     }
 }
+
+/// Largest RTSP body accepted (an SDP is a few kilobytes).
+const MAX_BODY: usize = 1 << 20;
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
@@ -239,5 +248,22 @@ pub mod enc {
             assert!(super::open(&k, &m, true).is_err(), "client/host IVs must differ");
             assert!(super::open(&k, &m[..m.len() - 1], false).unwrap().is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::Message;
+
+    #[test]
+    fn content_length_is_bounded() {
+        let huge = b"ANNOUNCE x RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 99999999999999999999\r\n\r\n";
+        assert!(Message::parse(huge).is_err(), "unparsable length must not count as 0");
+        let big = b"ANNOUNCE x RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 2000000\r\n\r\n";
+        assert!(Message::parse(big).is_err());
+        let max = format!("ANNOUNCE x RTSP/1.0\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+        assert!(Message::parse(max.as_bytes()).is_err(), "no overflow");
+        let ok = b"ANNOUNCE x RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc";
+        assert_eq!(Message::parse(ok).unwrap().unwrap().0.body, b"abc");
     }
 }
