@@ -66,12 +66,14 @@ Rendez-vous sur la **[dernière version](https://github.com/RM4Y/2moon/releases/
 
 | Système | Fichier | Installation |
 |---|---|---|
-| **Windows 10 / 11** (64 bits) | `2moon-…-windows-x86_64-setup.exe` | Lancez l'installateur : application, hôte en service et manettes virtuelles |
 | **macOS** (Apple Silicon) | `2moon-…-macos-arm64.dmg` | Glissez **2moon** dans Applications ; la 1ʳᵉ fois : clic droit › **Ouvrir** |
-| **Debian, Ubuntu** | `2moon_…_amd64.deb` | `sudo apt install ./2moon_…_amd64.deb` |
-| **Fedora, openSUSE** | `2moon-….x86_64.rpm` | `sudo dnf install ./2moon-….x86_64.rpm` |
-| **Arch, Manjaro** | `2moon-…-x86_64.pkg.tar.zst` | `sudo pacman -U 2moon-…-x86_64.pkg.tar.zst` |
-| **Autre Linux** | `2moon-…-linux-x86_64.tar.gz` | Extrayez puis `./install.sh` (sans droits root) |
+| **Debian, Ubuntu** (ARM 64 bits) | `2moon_…_arm64.deb` | `sudo apt install ./2moon_…_arm64.deb` |
+| **Fedora, openSUSE** (ARM 64 bits) | `2moon-….aarch64.rpm` | `sudo dnf install ./2moon-….aarch64.rpm` |
+| **Arch, Manjaro** (ARM 64 bits) | `2moon-…-aarch64.pkg.tar.zst` | `sudo pacman -U 2moon-…-aarch64.pkg.tar.zst` |
+| **Autre Linux** (ARM 64 bits) | `2moon-…-linux-aarch64.tar.gz` | Extrayez puis `./install.sh` (sans droits root) |
+| **Hôte seul** (Linux ARM 64 bits) | `2moon-server-…-linux-aarch64.tar.gz` | Pour un serveur sans écran |
+
+Les paquets **Windows 10 / 11** et **Linux x86_64** (PC classiques) arrivent bientôt.
 
 FFmpeg, Opus et SDL3 sont fournis : rien d'autre à installer.
 
