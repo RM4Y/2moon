@@ -21,6 +21,8 @@ pub struct PortalCapture {
     _session: Option<Session<Screencast>>,
     _proxy: Option<Screencast>,
     _kwin: Option<crate::kwin::KwinScreencast>,
+    // Dropped after the PipeWire stream: removes the GNOME virtual monitor.
+    _mutter: Option<crate::mutter::VirtualMonitor>,
 }
 
 impl PortalCapture {
@@ -55,7 +57,7 @@ impl PortalCapture {
         info!("portal screencast: PipeWire node {node}, size {:?}", stream.size());
         let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
         let pw = PwCapture::connect(Some(fd), Some(node), fps, &[])?;
-        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: Some(session), _proxy: Some(proxy), _kwin: None }))
+        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: Some(session), _proxy: Some(proxy), _kwin: None, _mutter: None }))
     }
 
     /// Consume an existing PipeWire video node directly (no portal, no dialog).
@@ -68,7 +70,7 @@ impl PortalCapture {
         };
         info!("capturing PipeWire node {id} directly");
         let pw = PwCapture::connect(None, Some(id), fps, &[])?;
-        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: None }))
+        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: None, _mutter: None }))
     }
 
     /// Ask KWin for a dedicated screencast of an output (no dialog, works headless).
@@ -76,7 +78,67 @@ impl PortalCapture {
     pub fn from_kwin(output: &str, fps: u32, dmabuf: &[(u32, Vec<u64>)]) -> Result<Arc<Self>> {
         let k = crate::kwin::KwinScreencast::start(output)?;
         let pw = PwCapture::connect(None, Some(k.node), fps, &spa_formats(dmabuf))?;
-        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: Some(k) }))
+        Ok(Arc::new(Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: Some(k), _mutter: None }))
+    }
+}
+
+/// Which compositor makes the session's virtual monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VirtualKind {
+    /// KWin's `stream_virtual_output` (needs the KWin screencast permission).
+    Kde,
+    /// Mutter's `RecordVirtual`.
+    Gnome,
+}
+
+/// The virtual monitor a stream asks for, and what to do if it cannot have it.
+pub struct VirtualRequest {
+    pub kind: VirtualKind,
+    pub w: u32,
+    pub h: u32,
+    pub mirror: bool,
+    /// Output whose mode changes instead (`--output`).
+    pub output: String,
+}
+
+impl PortalCapture {
+    /// A new monitor of the client's size, made primary, and its capture.
+    fn open_virtual(v: &VirtualRequest, fps: u32, dmabuf: &[(u32, Vec<u64>)]) -> Result<Arc<Self>> {
+        // The size and rate go to the compositor through the format negotiation.
+        crate::pipewire::set_preferred(Some((v.w, v.h, fps)));
+        let (cap, before) = match v.kind {
+            VirtualKind::Kde => {
+                let before = crate::display::kde::names().unwrap_or_default();
+                let k = crate::kwin::KwinScreencast::start_virtual(v.w, v.h, crate::display::client_scale().unwrap_or(1.0))?;
+                if let Err(e) = crate::display::kde::set_virtual_rate(&before, fps) {
+                    warn!("virtual monitor: KWin keeps it at 60 Hz ({e:#}): the stream gets at most 60 fps instead of {fps}");
+                }
+                let pw = PwCapture::connect(None, Some(k.node), fps, &spa_formats(dmabuf))?;
+                (Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: Some(k), _mutter: None }, before)
+            }
+            VirtualKind::Gnome => {
+                let before = crate::display::gnome::connectors().unwrap_or_default();
+                let m = crate::mutter::VirtualMonitor::start()?;
+                let pw = PwCapture::connect(None, Some(m.node), fps, &spa_formats(dmabuf))?;
+                (Self { pw: Mutex::new(pw), _session: None, _proxy: None, _kwin: None, _mutter: Some(m) }, before)
+            }
+        };
+        let placed = match v.kind {
+            VirtualKind::Kde => crate::display::kde::place_new_first(&before),
+            VirtualKind::Gnome => crate::display::gnome::place_new_first(&before),
+        };
+        match placed {
+            Ok((area, connector)) => {
+                crate::uinput::set_abs_area(Some(area));
+                crate::display::set_linux_virtual(Some((v.kind, connector)));
+            }
+            Err(e) => warn!("virtual monitor: cannot make it the main display: {e:#}"),
+        }
+        if v.mirror {
+            info!("virtual monitor: mirroring is macOS only, the host's screens keep their resolution");
+        }
+        info!("virtual monitor {}x{}@{fps} ({:?})", v.w, v.h, v.kind);
+        Ok(Arc::new(cap))
     }
 }
 
@@ -160,22 +222,43 @@ pub struct PipeWireSource {
     cap: Option<Arc<PortalCapture>>,
     /// KWin output to capture for each stream (`None`: use the shared capture).
     kwin_output: Option<String>,
+    /// Virtual monitor to create at `start` (else: the capture above).
+    virtual_request: Option<VirtualRequest>,
+    /// The capture is a virtual monitor's.
+    is_virtual: bool,
     warned: bool,
     filled: bool,
 }
 
 impl PipeWireSource {
     pub fn new(cap: Arc<PortalCapture>) -> Self {
-        Self { cap: Some(cap), kwin_output: None, warned: false, filled: false }
+        Self { cap: Some(cap), kwin_output: None, virtual_request: None, is_virtual: false, warned: false, filled: false }
     }
 
     /// Capture a KWin output, from `start` (one screencast per stream).
     pub fn kwin(output: String) -> Self {
-        Self { cap: None, kwin_output: Some(output), warned: false, filled: false }
+        Self { cap: None, kwin_output: Some(output), virtual_request: None, is_virtual: false, warned: false, filled: false }
+    }
+
+    /// Capture a new virtual monitor of the client's size instead; if the compositor
+    /// cannot make one, switch the display's mode and capture as without it.
+    pub fn with_virtual(mut self, v: VirtualRequest) -> Self {
+        self.virtual_request = Some(v);
+        self
     }
 
     fn cap(&self) -> Result<&Arc<PortalCapture>> {
         self.cap.as_ref().context("screen capture not started")
+    }
+}
+
+impl Drop for PipeWireSource {
+    fn drop(&mut self) {
+        if self.is_virtual {
+            crate::pipewire::set_preferred(None);
+            crate::uinput::set_abs_area(None);
+            crate::display::set_linux_virtual(None);
+        }
     }
 }
 
@@ -189,7 +272,23 @@ impl VideoSource for PipeWireSource {
     }
 
     fn start(&mut self, fps: u32, dmabuf: &[(u32, Vec<u64>)]) -> Result<()> {
-        if let Some(output) = &self.kwin_output {
+        if let Some(v) = self.virtual_request.take() {
+            match PortalCapture::open_virtual(&v, fps, dmabuf) {
+                Ok(cap) => {
+                    self.cap = Some(cap);
+                    self.kwin_output = None;
+                    self.is_virtual = true;
+                }
+                Err(e) => {
+                    crate::pipewire::set_preferred(None);
+                    warn!("virtual monitor unavailable, changing the display's mode instead: {e:#}");
+                    crate::display::apply(&v.output, v.w, v.h, fps, v.mirror);
+                }
+            }
+        }
+        if self.is_virtual {
+            // Fall through to the wait for the format below.
+        } else if let Some(output) = &self.kwin_output {
             // A fresh screencast negotiates the client's frame rate and the
             // output's current refresh rate, and stops when the stream ends.
             self.cap = None;

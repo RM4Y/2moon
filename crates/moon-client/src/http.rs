@@ -74,6 +74,11 @@ pub struct LaunchParams {
     pub rikey: [u8; 16],
     pub rikeyid: u32,
     pub audio_channels: u32,
+    /// 2moon extension: the host's screen mirrors the stream (ignored by other hosts).
+    pub mirror_host_screen: bool,
+    /// Scale of this screen in percent (2moon hosts make their virtual display look
+    /// the same); 0: not sent.
+    pub scale_percent: u32,
 }
 
 pub struct GsClient {
@@ -371,6 +376,8 @@ impl GsClient {
             // We support encrypted RTSP (rtspenc://).
             ("corever", "1".into()),
             ("gcmap", "0".into()),
+            ("2moonMirror", (lp.mirror_host_screen as u8).to_string()),
+            ("2moonScale", lp.scale_percent.to_string()),
         ];
         let path = if resume { "/resume" } else { "/launch" };
         let doc = self.https_get(path, &params, Duration::from_secs(60)).await?;
@@ -380,6 +387,38 @@ impl GsClient {
             bail!("host refused to {}", if resume { "resume" } else { "launch" });
         }
         Ok(r.get("sessionUrl0").unwrap_or("").to_string())
+    }
+
+    /// The host's displays during the session (2moon hosts).
+    pub async fn display_layout(&self) -> Result<crate::display_menu::HostLayout> {
+        Self::layout_reply(self.https_get_raw("/2moon/displays", &[], Duration::from_secs(10)).await?)
+    }
+
+    /// Mirror or not, virtual display main or not, positions `(id, x, y)`; returns the new layout.
+    pub async fn apply_display_layout(&self, mirror: bool, main: bool, positions: &[(u32, f64, f64)]) -> Result<crate::display_menu::HostLayout> {
+        let pos = positions.iter().map(|(id, x, y)| format!("{id}:{}:{}", x.round(), y.round())).collect::<Vec<_>>().join(";");
+        let params = [("mirror", (mirror as u8).to_string()), ("main", (main as u8).to_string()), ("pos", pos)];
+        Self::layout_reply(self.https_get_raw("/2moon/displays/apply", &params, Duration::from_secs(20)).await?)
+    }
+
+    /// Scale of the streamed display's desktop, in percent; returns the new layout.
+    pub async fn set_display_scale(&self, percent: u32) -> Result<crate::display_menu::HostLayout> {
+        let (status, body) = self.https_get_raw("/2moon/displays/scale", &[("pct", percent.to_string())], Duration::from_secs(20)).await?;
+        if status == 404 {
+            bail!("cet hôte ne sait pas encore changer d'échelle (mettez-le à jour)");
+        }
+        Self::layout_reply((status, body))
+    }
+
+    fn layout_reply((status, body): (u16, Bytes)) -> Result<crate::display_menu::HostLayout> {
+        if status == 404 {
+            bail!("cet hôte ne gère pas les écrans (mettez-le à jour)");
+        }
+        let l: crate::display_menu::HostLayout = serde_json::from_slice(&body).context("réponse inattendue de l'hôte")?;
+        if status != 200 {
+            bail!("{}", if l.reason.is_empty() { format!("erreur {status} de l'hôte") } else { l.reason });
+        }
+        Ok(l)
     }
 
     pub async fn cancel(&self) -> Result<()> {

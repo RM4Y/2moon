@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use tracing::info;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 #[allow(non_upper_case_globals, non_camel_case_types, dead_code, clippy::all)]
 pub mod proto {
@@ -75,32 +75,53 @@ pub struct KwinScreencast {
 impl KwinScreencast {
     /// Start a screencast of the output whose name contains `output` (any output if empty).
     pub fn start(output: &str) -> Result<Self> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            // Headless servers usually run outside the graphical session's environment.
-            std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
-        }
-        let conn = Connection::connect_to_env().context("cannot connect to the Wayland compositor (is WAYLAND_DISPLAY / XDG_RUNTIME_DIR set?)")?;
-        let (globals, mut queue) = registry_queue_init::<State>(&conn).context("wayland registry")?;
+        Self::open(Target::Output(output))
+    }
+
+    /// Create a virtual output of `w`×`h` pixels and stream it (KWin 5.27 and later).
+    /// It extends the desktop for as long as the stream lives.
+    /// `scale`: the desktop's scale on it (the client's, so it looks the same).
+    pub fn start_virtual(w: u32, h: u32, scale: f64) -> Result<Self> {
+        Self::open(Target::Virtual(w, h, scale))
+    }
+
+    /// Check that KWin lets this program use its screencast protocol, without
+    /// opening a stream: a headless host may have no output until a session
+    /// creates its virtual one.
+    pub fn check_access() -> Result<()> {
+        let (_conn, globals, queue) = connect()?;
+        bind_screencast(&globals, &queue.handle())?;
+        Ok(())
+    }
+
+    fn open(target: Target) -> Result<Self> {
+        let (conn, globals, mut queue) = connect()?;
         let qh = queue.handle();
         let mut st = State::default();
-        let sc: ZkdeScreencastUnstableV1 = globals.bind(&qh, 1..=1, ()).context(
-            "KWin did not expose zkde_screencast_unstable_v1 to this program. Run `moon-server --install-kwin-permission` once, then restart the server",
-        )?;
-        for g in globals.contents().clone_list() {
-            if g.interface == "wl_output" {
-                let o: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-                st.outputs.push((o, String::new()));
+        let sc = bind_screencast(&globals, &qh)?;
+        let (stream, what) = match target {
+            Target::Virtual(w, h, scale) => {
+                anyhow::ensure!(sc.version() >= 2, "this KWin cannot create virtual outputs (Plasma 5.27 or later is needed)");
+                (sc.stream_virtual_output("2moon".into(), w as i32, h as i32, scale, POINTER_EMBEDDED, &qh, ()), format!("virtual output {w}x{h} at scale {scale}"))
             }
-        }
-        queue.roundtrip(&mut st)?;
-        let names: Vec<String> = st.outputs.iter().map(|(_, n)| n.clone()).collect();
-        let (out, name) = st
-            .outputs
-            .iter()
-            .find(|(_, n)| output.is_empty() || n.contains(output))
-            .cloned()
-            .with_context(|| format!("no output matching '{output}' (available: {names:?})"))?;
-        let stream = sc.stream_output(&out, POINTER_EMBEDDED, &qh, ());
+            Target::Output(output) => {
+                for g in globals.contents().clone_list() {
+                    if g.interface == "wl_output" {
+                        let o: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
+                        st.outputs.push((o, String::new()));
+                    }
+                }
+                queue.roundtrip(&mut st)?;
+                let names: Vec<String> = st.outputs.iter().map(|(_, n)| n.clone()).collect();
+                let (out, name) = st
+                    .outputs
+                    .iter()
+                    .find(|(_, n)| output.is_empty() || n.contains(output))
+                    .cloned()
+                    .with_context(|| format!("no output matching '{output}' (available: {names:?})"))?;
+                (sc.stream_output(&out, POINTER_EMBEDDED, &qh, ()), format!("output '{name}' (outputs: {names:?})"))
+            }
+        };
         for _ in 0..50 {
             queue.roundtrip(&mut st)?;
             if st.node.is_some() || st.failed.is_some() || st.closed {
@@ -112,9 +133,30 @@ impl KwinScreencast {
             bail!("KWin refused the screencast: {e}");
         }
         let node = st.node.context("KWin did not create the screencast stream")?;
-        info!("KWin screencast of output '{name}' -> PipeWire node {node} (outputs: {names:?})");
+        info!("KWin screencast of {what} -> PipeWire node {node}");
         Ok(Self { node, _conn: conn, _stream: stream, _queue: Arc::new(std::sync::Mutex::new(queue)) })
     }
+}
+
+fn connect() -> Result<(Connection, wayland_client::globals::GlobalList, EventQueue<State>)> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        // Headless servers usually run outside the graphical session's environment.
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+    }
+    let conn = Connection::connect_to_env().context("cannot connect to the Wayland compositor (is WAYLAND_DISPLAY / XDG_RUNTIME_DIR set?)")?;
+    let (globals, queue) = registry_queue_init::<State>(&conn).context("wayland registry")?;
+    Ok((conn, globals, queue))
+}
+
+fn bind_screencast(globals: &wayland_client::globals::GlobalList, qh: &QueueHandle<State>) -> Result<ZkdeScreencastUnstableV1> {
+    globals.bind(qh, 1..=2, ()).context(
+        "KWin did not expose zkde_screencast_unstable_v1 to this program. Run `moon-server --install-kwin-permission` once, then restart the server",
+    )
+}
+
+enum Target<'a> {
+    Output(&'a str),
+    Virtual(u32, u32, f64),
 }
 
 /// Write the desktop file that authorises this executable to use KWin's screencast protocol.

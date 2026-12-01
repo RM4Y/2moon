@@ -7,9 +7,10 @@ l'ordinateur et suit la session ouverte.
 
 Premiers pas
 ------------
-1. Ouvrez « Administration 2moon » (menu Démarrer) sur ce PC et créez le
-   compte administrateur. Le navigateur signale un certificat inconnu : c'est
-   normal, l'hôte utilise son propre certificat.
+1. Ouvrez l'application 2moon sur ce PC : tant que l'hôte n'a pas de compte,
+   elle s'ouvre en mode Hôte et propose de le créer (identifiant et mot de
+   passe). Le panneau web (« Administration 2moon ») n'est plus nécessaire
+   pour ça ; il reste utile depuis un autre appareil.
 2. Sur l'appareil client, ajoutez cet hôte (il est détecté sur le réseau
    local) et entrez le code PIN affiché dans le panneau d'administration.
 3. Lancez « Desktop » ou une application ajoutée dans le panneau.
@@ -18,6 +19,20 @@ Encodage vidéo : NVIDIA (NVENC), AMD (AMF) ou Intel (Quick Sync), choisi
 automatiquement ; à défaut, encodage logiciel H.264.
 
 Manettes : nécessitent le pilote ViGEmBus (proposé par l'installateur).
+
+Micro des clients (chat vocal) : nécessite le câble audio virtuel VB-CABLE,
+proposé par l'installateur. VB-CABLE est un logiciel de VB-Audio
+(www.vb-cable.com), distribué en donationware : toute participation est la
+bienvenue. Pendant le stream, « CABLE Output » devient le micro par défaut,
+puis l'ancien micro est rétabli. Un redémarrage termine son installation.
+
+Écran virtuel : le Virtual Display Driver (github.com/VirtualDrivers, licence
+MIT, signé par SignPath Foundation), proposé par l'installateur. Pendant une
+session, l'hôte l'allume à la résolution et à la fréquence exactes du client,
+en fait l'écran principal, puis l'éteint et remet les écrans comme avant.
+Ses réglages sont dans C:\VirtualDisplayDriver ; l'hôte les rétablit aussi.
+Sans lui, l'hôte prend un mode de l'écran réel, sinon l'image est mise à
+l'échelle.
 
 Fichiers
 --------

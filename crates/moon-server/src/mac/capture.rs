@@ -158,16 +158,21 @@ impl VideoSource for ScreenSource {
         }
         let displays = sck::displays()?;
         let main = objc2_core_graphics::CGMainDisplayID();
-        let pick = match self.output.trim().parse::<usize>() {
+        // The session's virtual display first: it has the client's size.
+        let virt = crate::display::virtual_display().and_then(|(id, rect)| displays.iter().find(|d| d.id == id).map(|d| (d, rect)));
+        let pick = virt.map(|(d, _)| d).or_else(|| match self.output.trim().parse::<usize>() {
             Ok(n) if n >= 1 => displays.get(n - 1),
             _ => displays.iter().find(|d| d.id == main).or(displays.first()),
-        };
+        });
         let Some(display) = pick else { bail!("no display to capture") };
         let (dw, dh, refresh) = sck::display_mode(display.id);
         self.fps = fps;
         let (w, h) = self.want.unwrap_or((dw, dh));
-        let b = objc2_core_graphics::CGDisplayBounds(display.id);
-        *CAPTURED_RECT.lock().unwrap() = Some((b.origin.x, b.origin.y, b.size.width, b.size.height));
+        let rect = virt.map(|(_, r)| r).unwrap_or_else(|| {
+            let b = objc2_core_graphics::CGDisplayBounds(display.id);
+            (b.origin.x, b.origin.y, b.size.width, b.size.height)
+        });
+        *CAPTURED_RECT.lock().unwrap() = Some(rect);
         let id = display.id;
         info!("capturing display {id} ({dw}x{dh} at {refresh:.0} Hz) with ScreenCaptureKit, pictures of {w}x{h}");
         self.inner.shared.lock().unwrap().refresh = refresh;

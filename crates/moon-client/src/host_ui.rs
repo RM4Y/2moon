@@ -19,13 +19,14 @@ pub(super) enum HostTab {
     Reglages,
 }
 
-const TABS: [(HostTab, &str); 6] = [
-    (HostTab::Session, "Session"),
-    (HostTab::Appareils, "Appareils"),
-    (HostTab::Applications, "Applications"),
-    (HostTab::Hote, "Hôte"),
-    (HostTab::Journal, "Journal"),
-    (HostTab::Reglages, "Réglages"),
+/// Sections of the Host page, in order: (section, side nav label, heading).
+const TABS: [(HostTab, &str, &str); 6] = [
+    (HostTab::Session, "Session", "Session"),
+    (HostTab::Appareils, "Appareils", "Appareils appairés"),
+    (HostTab::Applications, "Applications", "Applications"),
+    (HostTab::Hote, "Hôte", "Hôte"),
+    (HostTab::Journal, "Journal", "Journal"),
+    (HostTab::Reglages, "Réglages", "Réglages de l'hôte"),
 ];
 
 /// What the host last told us (written by background requests).
@@ -48,6 +49,9 @@ struct HostData {
     service: Option<ServiceState>,
     /// Messages for the toast.
     notices: Vec<String>,
+    /// The host of this computer has no admin account yet (asked without logging in,
+    /// so it is known even when the app cannot read the host's token, as on Windows).
+    setup_required: Option<bool>,
 }
 
 /// An application being edited (id 0: a new one).
@@ -60,23 +64,32 @@ struct AppEdit {
 }
 
 pub(super) struct HostPanel {
-    pub(super) tab: HostTab,
+    /// One page that scrolls: where each section was last frame, the section to
+    /// scroll to, the one picked in the nav, and the page scrolled to its end.
+    section_tops: [f32; 6],
+    jump: Option<usize>,
+    pick: Option<usize>,
+    at_bottom: bool,
     api: Option<HostApi>,
     data: Arc<Mutex<HostData>>,
     busy: Arc<AtomicBool>,
     service_busy: Arc<AtomicBool>,
+    /// The virtual microphone is being installed (macOS).
+    mic_busy: Arc<AtomicBool>,
     last_poll: Option<Instant>,
     last_service_check: Option<Instant>,
     last_discover: Option<Instant>,
     /// Data to fetch again at the next poll (after an action).
     dirty: bool,
     pin: String,
-    follow: bool,
     name_edit: Option<String>,
     pw_current: String,
     pw_new: String,
     setup_user: String,
     setup_pass: String,
+    setup_confirm: String,
+    last_setup_check: Option<Instant>,
+    setup_busy: Arc<AtomicBool>,
     login_user: String,
     login_pass: String,
     login_port: String,
@@ -92,22 +105,28 @@ pub(super) struct HostPanel {
 impl Default for HostPanel {
     fn default() -> Self {
         Self {
-            tab: HostTab::Session,
+            section_tops: [f32::MAX; 6],
+            jump: None,
+            pick: None,
+            at_bottom: false,
             api: None,
             data: Default::default(),
             busy: Default::default(),
             service_busy: Default::default(),
+            mic_busy: Default::default(),
             last_poll: None,
             last_service_check: None,
             last_discover: None,
             dirty: true,
             pin: String::new(),
-            follow: true,
             name_edit: None,
             pw_current: String::new(),
             pw_new: String::new(),
             setup_user: String::new(),
             setup_pass: String::new(),
+            setup_confirm: String::new(),
+            last_setup_check: None,
+            setup_busy: Default::default(),
             login_user: String::new(),
             login_pass: String::new(),
             login_port: host_api::DEFAULT_ADMIN_PORT.to_string(),
@@ -148,6 +167,13 @@ fn fmt_uptime(secs: f64) -> String {
 }
 
 impl HostPanel {
+    /// Scroll the page to this section.
+    pub(super) fn show_section(&mut self, tab: HostTab) {
+        let i = TABS.iter().position(|t| t.0 == tab).unwrap_or(0);
+        self.jump = Some(i);
+        self.pick = Some(i);
+    }
+
     /// Fetch everything again (mode just switched to Host).
     pub(super) fn dirty_all(&mut self) {
         self.dirty = true;
@@ -188,6 +214,21 @@ impl GuiApp {
                 ctx2.request_repaint();
             });
         }
+        // Has the host an account yet? Asked without logging in (`/api/state` is open),
+        // until it has one.
+        if hp.data.lock().unwrap().setup_required != Some(false) && !hp.setup_busy.load(Ordering::Relaxed) && hp.last_setup_check.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            hp.last_setup_check = Some(Instant::now());
+            hp.setup_busy.store(true, Ordering::Relaxed);
+            let port = hp.api.as_ref().map(|a| a.port()).unwrap_or_else(|| hp.login_port.trim().parse().unwrap_or(host_api::DEFAULT_ADMIN_PORT));
+            let (data, busy, ctx2) = (hp.data.clone(), hp.setup_busy.clone(), ctx.clone());
+            self.rt.as_ref().expect("tokio runtime").spawn(async move {
+                if let Some(required) = host_api::setup_required(port).await {
+                    data.lock().unwrap().setup_required = Some(required);
+                    ctx2.request_repaint();
+                }
+                busy.store(false, Ordering::Relaxed);
+            });
+        }
         let hp = &mut self.host;
         if let Some(api) = hp.api.clone() {
             let due = hp.dirty || hp.last_poll.is_none_or(|t| t.elapsed() > Duration::from_millis(1500));
@@ -196,10 +237,9 @@ impl GuiApp {
                 hp.dirty = false;
                 hp.last_poll = Some(Instant::now());
                 hp.busy.store(true, Ordering::Relaxed);
-                let tab = hp.tab;
                 let (data, busy, ctx2) = (hp.data.clone(), hp.busy.clone(), ctx.clone());
-                let need_apps = tab == HostTab::Applications && (full || data.lock().unwrap().apps.is_none());
-                let need_settings = tab == HostTab::Reglages && (full || data.lock().unwrap().settings.as_ref().is_none_or(settings_pending));
+                let need_apps = full || data.lock().unwrap().apps.is_none();
+                let need_settings = full || data.lock().unwrap().settings.as_ref().is_none_or(settings_pending);
                 self.rt().spawn(async move {
                     let r: anyhow::Result<()> = async {
                         let st = api.get("/api/status").await?;
@@ -238,7 +278,7 @@ impl GuiApp {
                             d.settings = Some(set);
                             d.state = Some(state);
                         }
-                        if tab == HostTab::Journal {
+                        {
                             let logs = api.get("/api/logs?n=300").await?;
                             data.lock().unwrap().logs = logs.as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default();
                         }
@@ -327,14 +367,16 @@ impl GuiApp {
         let main_w = x0 + w - main_left;
         let connected = self.host.api.as_ref().is_some_and(|a| !a.needs_login()) && self.host.data.lock().unwrap().status.is_some() && self.host.data.lock().unwrap().error.is_none();
 
-        // Side navigation: one moon phase per tab, new moon to full moon.
+        // Side navigation: one moon phase per section, new moon to full moon. The
+        // sections follow each other on one page; a click scrolls to it.
         let device_count = self.host.data.lock().unwrap().clients.as_ref().map(|c| c.len());
+        let active = super::nav_active(ui, &self.host.section_tops, body.top() + 160.0, self.host.at_bottom.then_some(body.bottom()), &mut self.host.pick);
         let tabs_rect = if side { Rect::from_min_max(pos2(x0, body.top() + 48.0), pos2(x0 + 220.0, body.bottom())) } else { Rect::from_min_size(pos2(x0, body.top() + 12.0), vec2(w, 44.0)) };
         let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect).layout(if side { Layout::top_down(Align::Min) } else { Layout::left_to_right(Align::Center) }));
         nui.spacing_mut().item_spacing = vec2(2.0, 2.0);
         let phases = [0u8, 1, 2, 4, 3, 3];
-        for (i, (tab, label)) in TABS.iter().enumerate() {
-            let on = self.host.tab == *tab;
+        for (i, (tab, label, _)) in TABS.iter().enumerate() {
+            let on = connected && i == active;
             let count = (*tab == HostTab::Appareils).then_some(device_count).flatten();
             let label_w = nui.painter().layout_no_wrap(label.to_string(), th::body(15.0), th::TEXT).size().x;
             let width = if side { 220.0 } else { label_w + 48.0 + if count.is_some() { 28.0 } else { 0.0 } };
@@ -355,56 +397,113 @@ impl GuiApp {
                 p.rect_filled(br, 10.0, th::white(0.1));
                 p.galley(br.center() - g.size() / 2.0, g, th::TEXT);
             }
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
-                self.host.tab = *tab;
-                self.host.dirty = true;
-                self.host.app_edit = None;
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.host.jump = Some(i);
+                self.host.pick = Some(i);
             }
-        }
-        if side {
-            nui.add_space(16.0);
-            nui.allocate_ui_with_layout(vec2(200.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(200.0);
-                th::text(ui, "Une phase de lune par onglet, de la nouvelle lune à la pleine lune.", th::body(13.0), th::FAINT);
-            });
         }
 
         let top = if side { body.top() } else { body.top() + 60.0 };
         let scroll = Rect::from_min_max(pos2(main_left, top), body.max);
         let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(scroll).layout(Layout::top_down(Align::Min)));
         let hostname = self.host.data.lock().unwrap().status.as_ref().map(|v| s(v, "hostname").to_string()).unwrap_or_default();
-        let tab = self.host.tab;
-        let title = match tab {
-            HostTab::Session => "Session",
-            HostTab::Appareils => "Appareils appairés",
-            HostTab::Applications => "Applications",
-            HostTab::Hote => "Hôte",
-            HostTab::Journal => "Journal",
-            HostTab::Reglages => "Réglages de l'hôte",
-        };
-        egui::ScrollArea::vertical().id_salt(("host", tab)).auto_shrink([false; 2]).stick_to_bottom(tab == HostTab::Journal && self.host.follow).show(&mut sui, |ui| {
+        let out = egui::ScrollArea::vertical().id_salt("host").auto_shrink([false; 2]).show(&mut sui, |ui| {
             ui.set_width(main_w);
             ui.add_space(if side { 48.0 } else { 16.0 });
-            th::eyebrow(ui, &if hostname.is_empty() { "Hôte".to_string() } else { format!("Hôte · {hostname}") }, th::ACCENT);
+            th::eyebrow(ui, "Hôte", th::ACCENT);
             ui.add_space(2.0);
-            th::text(ui, title, th::display((main_w / 12.0).clamp(36.0, 64.0)), th::TEXT);
+            th::text(ui, if hostname.is_empty() { "Cet ordinateur" } else { &hostname }, th::display((main_w / 12.0).clamp(36.0, 64.0)), th::TEXT);
             ui.add_space(36.0);
             if !connected {
+                self.host.section_tops = [f32::MAX; 6];
                 self.host_offline_ui(ui);
             } else {
-                match tab {
-                    HostTab::Session => self.host_session_ui(ui),
-                    HostTab::Appareils => self.host_devices_ui(ui),
-                    HostTab::Applications => self.host_apps_ui(ui, ctx),
-                    HostTab::Hote => self.host_info_ui(ui),
-                    HostTab::Journal => self.host_logs_ui(ui),
-                    HostTab::Reglages => self.host_settings_ui(ui),
+                if self.host.data.lock().unwrap().setup_required == Some(true) {
+                    if self.account_setup_card(ui) {
+                        self.create_account();
+                    }
+                    ui.add_space(32.0);
+                }
+                for (i, (tab, _, heading)) in TABS.iter().enumerate() {
+                    let r = ui
+                        .horizontal(|ui| {
+                            th::phase(ui, 22.0, phases[i], th::ACCENT);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(*heading).font(th::display(30.0)).color(th::TEXT));
+                        })
+                        .response
+                        .rect;
+                    self.host.section_tops[i] = r.top();
+                    if self.host.jump == Some(i) {
+                        ui.scroll_to_rect(r.expand2(vec2(0.0, 24.0)), Some(Align::TOP));
+                        self.host.jump = None;
+                    }
+                    ui.add_space(20.0);
+                    match tab {
+                        HostTab::Session => self.host_session_ui(ui),
+                        HostTab::Appareils => self.host_devices_ui(ui),
+                        HostTab::Applications => self.host_apps_ui(ui, ctx),
+                        HostTab::Hote => self.host_info_ui(ui),
+                        HostTab::Journal => self.host_logs_ui(ui),
+                        HostTab::Reglages => self.host_settings_ui(ui),
+                    }
+                    ui.add_space(56.0);
                 }
             }
             ui.add_space(48.0);
         });
+        self.host.at_bottom = super::scrolled_to_bottom(&out);
         self.unpair_dialog(ctx);
         self.regen_dialog(ctx);
+    }
+
+    // ------------------------------------------------------------ account
+
+    /// First use: create the host's admin account here, without the web panel.
+    /// True when "Créer le compte" was clicked.
+    fn account_setup_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut create = false;
+        th::card(th::ACCENT).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            th::eyebrow(ui, "Première utilisation", th::ACCENT);
+            th::text(ui, "Créez le compte de l'hôte", th::display(26.0), th::TEXT);
+            th::text(ui, "Aussi pour l'interface web. 8 caractères minimum.", th::body(14.0), th::MUTED);
+            let w = ui.available_width().min(420.0);
+            create = account_fields(ui, &mut self.host, w);
+        });
+        create
+    }
+
+    /// Send `/api/setup` to this computer's host. From this computer no setup token is
+    /// needed; the answer's session cookie logs the app in when it has no local token.
+    fn create_account(&mut self) {
+        let (user, pass) = (self.host.setup_user.trim().to_string(), std::mem::take(&mut self.host.setup_pass));
+        self.host.setup_confirm.clear();
+        let api = match self.host.api.clone() {
+            Some(a) => a,
+            None => {
+                let port = self.host.login_port.trim().parse().unwrap_or(host_api::DEFAULT_ADMIN_PORT);
+                let a = HostApi::with_login(port);
+                self.host.api = Some(a.clone());
+                a
+            }
+        };
+        let data = self.host.data.clone();
+        self.host.dirty = true;
+        self.host.login_user = user.clone();
+        self.rt().spawn(async move {
+            let r = api.post("/api/setup", json!({"user": user, "password": pass})).await;
+            let mut d = data.lock().unwrap();
+            match r {
+                Ok(_) => {
+                    d.setup_required = Some(false);
+                    d.state = None;
+                    d.notices.push("Compte créé".into());
+                }
+                Err(e) => d.notices.push(format!("{e:#}")),
+            }
+        });
     }
 
     // ------------------------------------------------------------ offline
@@ -415,14 +514,21 @@ impl GuiApp {
             (d.service, d.error.clone())
         };
         let needs_login = self.host.api.as_ref().is_some_and(|a| a.needs_login());
+        let setup_required = self.host.data.lock().unwrap().setup_required == Some(true);
         let mut action = None;
+        if setup_required && (needs_login || (service == Some(ServiceState::Running) && self.host.api.is_none())) {
+            if self.account_setup_card(ui) {
+                self.create_account();
+            }
+            return;
+        }
         th::card(th::white(0.12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
             if needs_login || (service == Some(ServiceState::Running) && self.host.api.is_none() && cfg!(windows)) {
                 // Windows: the service's folder is for administrators; log in instead.
                 th::text(ui, "Connexion à l'hôte", th::display(26.0), th::TEXT);
-                th::text(ui, "Identifiant et mot de passe de l'interface web d'administration de l'hôte.", th::body(14.0), th::MUTED);
+                th::text(ui, "Compte de l'interface web.", th::body(14.0), th::MUTED);
                 let w = ui.available_width().min(420.0);
                 th::text_input(ui, &mut self.host.login_user, "Identifiant", w);
                 password_input(ui, &mut self.host.login_pass, "Mot de passe", w);
@@ -436,17 +542,17 @@ impl GuiApp {
                 Some(ServiceState::Missing) => (
                     "L'hôte n'est pas installé",
                     if cfg!(target_os = "macos") {
-                        "Installez l'hôte 2moon pour partager cet écran. macOS demandera d'autoriser moon-server dans Réglages Système › Confidentialité et sécurité › Enregistrement de l'écran, puis Accessibilité pour le clavier et la souris."
+                        "Puis autorisez moon-server : Enregistrement de l'écran et Accessibilité."
                     } else if cfg!(windows) {
-                        "Installez l'hôte avec l'installateur 2moon pour Windows."
+                        "Avec l'installateur 2moon pour Windows."
                     } else {
-                        "Installez l'hôte 2moon comme service de votre session (démarre avec le bureau)."
+                        "Service de votre session, lancé avec le bureau."
                     },
                     (!cfg!(windows)).then_some(("Installer et démarrer l'hôte", "install")),
                 ),
-                Some(ServiceState::Stopped) => ("L'hôte est arrêté", "Démarrez l'hôte pour que les clients puissent se connecter à cet ordinateur.", Some(("Démarrer l'hôte", "start"))),
-                Some(ServiceState::Running) => ("L'hôte démarre…", "Il répondra dans quelques secondes.", None),
-                Some(ServiceState::Unknown) | None => ("Recherche de l'hôte…", "Hôte 2moon de cet ordinateur.", None),
+                Some(ServiceState::Stopped) => ("L'hôte est arrêté", "Les clients ne peuvent pas se connecter.", Some(("Démarrer l'hôte", "start"))),
+                Some(ServiceState::Running) => ("L'hôte démarre…", "Quelques secondes.", None),
+                Some(ServiceState::Unknown) | None => ("Recherche de l'hôte…", "", None),
             };
             ui.horizontal(|ui| {
                 th::phases_spinner(ui, self.look.t());
@@ -529,7 +635,7 @@ impl GuiApp {
                     bitrate_chart(ui, history, (n(l, "bitrate_kbps") / 1000.0) as f32);
                 }
                 ui.add_space(4.0);
-                th::text(ui, "Arrête le stream du client, ou demande une image clé si l'image est abîmée.", th::body(13.0), th::MUTED);
+                th::text(ui, "Arrêter le stream ou demander une image clé.", th::body(13.0), th::MUTED);
                 ui.horizontal_wrapped(|ui| {
                     if th::button(ui, th::Btn::Outline, None, "Forcer une image clé", None, live.is_some()).clicked() {
                         *act = Some(("/api/session/idr", "Image clé demandée"));
@@ -659,7 +765,7 @@ impl GuiApp {
             th::text(ui, "Changer le code de l'hôte ?", th::display(22.0), th::TEXT);
             th::text(
                 ui,
-                "L'ancien code ne fonctionnera plus, tout de suite : les appareils qui se connectent avec lui (même ceux déjà appairés) n'auront plus accès à cet hôte à distance, et un stream en cours par l'accès à distance sera coupé. Il faudra leur donner le nouveau code.",
+                "L'ancien code cesse aussitôt de marcher, et un stream à distance en cours est coupé.",
                 th::body(14.0),
                 th::MUTED,
             );
@@ -711,13 +817,13 @@ impl GuiApp {
                 th::text(ui, if edit.id == 0 { "Nouvelle application" } else { "Modifier l'application" }, th::display(22.0), th::TEXT);
                 label_desc(ui, "Nom", None);
                 th::text_input(ui, &mut edit.title, "Bureau", ui.available_width());
-                label_desc(ui, "Commande au lancement", Some(if cfg!(windows) { "Exécutée quand un client lance l'application, arrêtée quand il la quitte. Vide : le bureau seul." } else { "Exécutée par sh -c quand un client lance l'application, arrêtée quand il la quitte. Vide : le bureau seul." }));
+                label_desc(ui, "Commande au lancement", Some("Vide : le bureau seul."));
                 th::text_input(ui, &mut edit.cmd, "steam -bigpicture", ui.available_width());
                 ui.horizontal(|ui| {
                     th::switch(ui, &mut edit.hdr);
                     th::text(ui, "Annoncer le HDR pour cette application", th::body(15.0), th::TEXT);
                 });
-                th::text(ui, "Vignette : se change depuis l'interface web de l'hôte (glisser une image).", th::body(13.0), th::FAINT);
+                th::text(ui, "Vignette : depuis l'interface web.", th::body(13.0), th::FAINT);
                 ui.horizontal(|ui| {
                     if edit.id != 0 && danger_button(ui, "Supprimer", true).clicked() {
                         action = Some(("/api/apps/delete", json!({"id": edit.id})));
@@ -817,6 +923,13 @@ impl GuiApp {
             ("Codecs", codec_list.join(" · ")),
             ("Ports", format!("HTTP {} · HTTPS {} · RTSP {}", n(&ports, "http"), n(&ports, "https"), n(&ports, "rtsp"))),
             ("Entrées reçues", format!("{}", n(&st, "input_events"))),
+            ("Micro du client", match st.get("mic") {
+                Some(m) if !b(m, "enabled") => "désactivé".into(),
+                Some(m) if !s(m, "device").is_empty() => format!("prêt · {}", s(m, "device")),
+                Some(_) if cfg!(windows) => "installez VB-CABLE (vb-audio.com/Cable)".into(),
+                Some(_) => "micro virtuel absent".into(),
+                None => String::new(),
+            }),
         ];
         th::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -833,33 +946,64 @@ impl GuiApp {
                 });
             }
         });
+        #[cfg(target_os = "macos")]
+        self.mic_install_ui(ui, &st);
+    }
+
+    /// macOS: install the "2moon Microphone" driver, needed to receive the client's microphone.
+    #[cfg(target_os = "macos")]
+    fn mic_install_ui(&mut self, ui: &mut egui::Ui, st: &Value) {
+        let installed = std::path::Path::new(host_api::MIC_DRIVER_PATH).exists();
+        if installed && st.get("mic").is_none_or(|m| !s(m, "device").is_empty()) {
+            return;
+        }
+        ui.add_space(16.0);
+        th::text(ui, "Requis pour recevoir le micro des clients. Mot de passe administrateur demandé.", th::body(13.0), th::MUTED);
+        ui.add_space(8.0);
+        let busy = self.host.mic_busy.load(Ordering::Relaxed);
+        let label = if busy { "Installation…" } else if installed { "Réinstaller le micro virtuel" } else { "Installer le micro virtuel" };
+        if th::button(ui, th::Btn::Accent, None, label, None, !busy).clicked() {
+            let (data, flag) = (self.host.data.clone(), self.host.mic_busy.clone());
+            flag.store(true, Ordering::Relaxed);
+            self.host.dirty = true;
+            self.rt().spawn_blocking(move || {
+                let r = host_api::install_mic_driver();
+                data.lock().unwrap().notices.push(match r {
+                    Ok(()) => "Micro virtuel installé".into(),
+                    Err(e) => format!("{e:#}"),
+                });
+                flag.store(false, Ordering::Relaxed);
+            });
+        }
     }
 
     // ------------------------------------------------------------ log
 
     fn host_logs_ui(&mut self, ui: &mut egui::Ui) {
+        // Height of the page's visible part (the page scrolls; the log fits in it).
+        let view_h = ui.clip_rect().height();
         let logs = self.host.data.lock().unwrap().logs.clone();
-        ui.horizontal(|ui| {
-            th::switch(ui, &mut self.host.follow);
-            th::text(ui, "suivre", th::mono(13.0), th::TEXT2);
-        });
-        ui.add_space(12.0);
         th::panel().inner_margin(20).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 3.0;
-            if logs.is_empty() {
-                th::text(ui, "Journal vide.", th::mono(12.0), th::MUTED);
-            }
-            for l in &logs {
-                let col = if l.contains(" ERROR ") {
-                    th::WARN
-                } else if l.contains(" WARN ") {
-                    Color32::from_rgb(0xFF, 0xC8, 0x57)
-                } else {
-                    th::TEXT2
-                };
-                th::text(ui, l, th::mono(12.0), col);
-            }
+            // The log scrolls inside its panel and fills the view under its heading.
+            let h = (view_h - 130.0).max(300.0);
+            egui::ScrollArea::vertical().id_salt("host-log").min_scrolled_height(h).max_height(h).auto_shrink([false; 2]).stick_to_bottom(true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if logs.is_empty() {
+                    th::text(ui, "Journal vide.", th::mono(12.0), th::MUTED);
+                }
+                for l in &logs {
+                    let col = if l.contains(" ERROR ") {
+                        th::WARN
+                    } else if l.contains(" WARN ") {
+                        Color32::from_rgb(0xFF, 0xC8, 0x57)
+                    } else {
+                        th::TEXT2
+                    };
+                    th::text(ui, l, th::mono(12.0), col);
+                }
+            });
         });
     }
 
@@ -902,7 +1046,7 @@ impl GuiApp {
                 if let Some(list) = set.get("keyboards").and_then(|k| k.as_array()) {
                     options.extend(list.iter().map(|k| (s(k, "id").to_string(), s(k, "label").to_string())));
                 }
-                split_row(ui, vec2(320.0, 40.0), "Type de clavier", Some("Disposition utilisée pour taper le texte envoyé par les clients (saisie de texte, coller, clavier du téléphone). Les touches, elles, suivent toujours la disposition active de l'hôte."), |ui| {
+                split_row(ui, vec2(320.0, 40.0), "Type de clavier", Some("Pour le texte collé ou tapé au téléphone."), |ui| {
                     if let Some(v) = combo(ui, "host-kb", &current, &options, 320.0) {
                         patch = Some(json!({"keyboard": v}));
                     }
@@ -913,7 +1057,7 @@ impl GuiApp {
                 let saved = s(&set, "host_name").to_string();
                 let default = s(&set, "host_name_default").to_string();
                 let edit = self.host.name_edit.get_or_insert_with(|| saved.clone());
-                split_row(ui, vec2(320.0, 48.0), "Nom de l'hôte", Some("Nom affiché dans les clients 2moon. Vide : le nom du système."), |ui| {
+                split_row(ui, vec2(320.0, 48.0), "Nom de l'hôte", Some("Vide : nom du système."), |ui| {
                     let r = th::text_input(ui, edit, &default, 320.0);
                     if r.lost_focus() && edit.trim() != saved {
                         patch = Some(json!({"host_name": edit.trim()}));
@@ -934,7 +1078,7 @@ impl GuiApp {
                     };
                     options.push((p, label));
                 }
-                split_row(ui, vec2(320.0, 40.0), "Qualité d'encodage", Some("Preset de l'encodeur NVENC : plus la qualité est haute, plus le GPU travaille. Appliqué au prochain lancement de stream."), |ui| {
+                split_row(ui, vec2(320.0, 40.0), "Qualité d'encodage", Some("NVENC, au prochain stream."), |ui| {
                     if let Some(v) = combo(ui, "host-preset", &current, &options, 320.0) {
                         patch = Some(json!({"nvenc_preset": v}));
                     }
@@ -962,7 +1106,7 @@ impl GuiApp {
                             .collect()
                     })
                     .unwrap_or_default();
-                split_row(ui, vec2(320.0, 40.0), "Arrêt automatique", Some("Quitte l'application lancée (et arrête sa commande) quand aucun client ne streame depuis ce temps."), |ui| {
+                split_row(ui, vec2(320.0, 40.0), "Arrêt automatique", Some("Sans client depuis ce temps."), |ui| {
                     if let Some(v) = combo(ui, "host-autoquit", &current, &options, 320.0) {
                         patch = Some(json!({"auto_quit_min": v.parse::<u64>().unwrap_or(0)}));
                     }
@@ -978,7 +1122,7 @@ impl GuiApp {
                 let desc = if !available {
                     "Désactivé au démarrage du service (--no-remote).".to_string()
                 } else if !wanted || state == "off" {
-                    "Les clients 2moon joignent l'hôte depuis Internet sans rien ouvrir sur le routeur : connexion directe à travers le NAT, ou par un serveur relais en dernier recours. Passe par les serveurs publics d'iroh (n0).".to_string()
+                    "Depuis Internet, sans ouvrir de port.".to_string()
                 } else if state == "online" {
                     "Actif : joignable depuis Internet".to_string()
                 } else if state == "failed" {
@@ -996,7 +1140,7 @@ impl GuiApp {
             });
             if let Some(code) = code {
                 row(ui, true, |ui| {
-                    let desc = format!("{code}\nÀ saisir dans 2moon (Ajouter un ordinateur) pour s'y connecter depuis l'extérieur. Les appareils déjà appairés le reçoivent tout seuls. Il faut toujours le code PIN pour appairer un nouvel appareil.");
+                    let desc = format!("{code}\nÀ saisir dans 2moon › Ajouter un ordinateur.");
                     split_row(ui, vec2(330.0, 48.0), "Code de l'hôte", Some(&desc), |ui| {
                         if danger_button(ui, "Changer le code", true).clicked() {
                             regen = true;
@@ -1012,7 +1156,8 @@ impl GuiApp {
         ui.add_space(32.0);
 
         // Web panel account: create it (first use) or change its password.
-        let setup_required = state.as_ref().is_some_and(|s| b(s, "setup_required"));
+        let setup_required = state.as_ref().is_some_and(|s| b(s, "setup_required")) && self.host.data.lock().unwrap().setup_required != Some(false);
+        let mut create = false;
         let mut pw_action: Option<(&'static str, Value)> = None;
         th::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1021,16 +1166,13 @@ impl GuiApp {
             row(ui, false, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let w = ui.available_width().min(420.0);
-                if setup_required {
-                    label_desc(ui, "Compte de l'interface web", Some("Première utilisation : créez le compte administrateur du panneau web (8 caractères minimum)."));
-                    th::text_input(ui, &mut self.host.setup_user, "Identifiant", w);
-                    password_input(ui, &mut self.host.setup_pass, "Mot de passe", w);
-                    let ok = !self.host.setup_user.trim().is_empty() && self.host.setup_pass.chars().count() >= 8;
-                    if th::button(ui, th::Btn::OutlineStrong, None, "Créer le compte", None, ok).clicked() {
-                        pw_action = Some(("/api/setup", json!({"user": self.host.setup_user.trim(), "password": std::mem::take(&mut self.host.setup_pass)})));
-                    }
+                if setup_required && self.host.data.lock().unwrap().setup_required == Some(true) {
+                    label_desc(ui, "Compte de l'interface web", Some("À créer en haut de la page."));
+                } else if setup_required {
+                    label_desc(ui, "Compte de l'interface web", Some("À créer, 8 caractères minimum."));
+                    create = account_fields(ui, &mut self.host, w);
                 } else {
-                    label_desc(ui, "Mot de passe", Some("Mot de passe de ce panneau d'administration."));
+                    label_desc(ui, "Mot de passe", None);
                     password_input(ui, &mut self.host.pw_current, "Mot de passe actuel", w);
                     password_input(ui, &mut self.host.pw_new, "Nouveau mot de passe", w);
                     let ok = !self.host.pw_current.is_empty() && self.host.pw_new.chars().count() >= 8;
@@ -1059,7 +1201,7 @@ impl GuiApp {
             ui.spacing_mut().item_spacing.y = 0.0;
             section_head(ui, 3, "Service");
             row(ui, true, |ui| {
-                split_row(ui, vec2(300.0, 48.0), "Hôte 2moon", Some("L'hôte tourne en service, même quand cette application est fermée."), |ui| {
+                split_row(ui, vec2(300.0, 48.0), "Hôte 2moon", Some("Tourne même appli fermée."), |ui| {
                     if danger_button(ui, "Arrêter l'hôte", !cfg!(windows)).clicked() {
                         svc = Some("stop");
                     }
@@ -1083,8 +1225,10 @@ impl GuiApp {
             self.host_post("/api/settings", p, Some("Paramètre enregistré"));
         }
         if let Some((path, body)) = pw_action {
-            let ok = if path == "/api/setup" { "Compte créé" } else { "Mot de passe changé" };
-            self.host_post(path, body, Some(ok));
+            self.host_post(path, body, Some("Mot de passe changé"));
+        }
+        if create {
+            self.create_account();
         }
         match svc {
             Some("stop") => self.service_action("stop"),
@@ -1121,6 +1265,20 @@ fn danger_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respons
     } else {
         resp
     }
+}
+
+/// Identifier, password and confirmation; true when "Créer le compte" is clicked.
+fn account_fields(ui: &mut egui::Ui, hp: &mut HostPanel, w: f32) -> bool {
+    th::text_input(ui, &mut hp.setup_user, "Identifiant", w);
+    password_input(ui, &mut hp.setup_pass, "Mot de passe", w);
+    password_input(ui, &mut hp.setup_confirm, "Confirmer le mot de passe", w);
+    let long = hp.setup_pass.chars().count() >= 8;
+    let same = hp.setup_pass == hp.setup_confirm;
+    if !hp.setup_confirm.is_empty() && !same {
+        th::text(ui, "Les deux mots de passe sont différents.", th::body(13.0), th::WARN);
+    }
+    let ok = !hp.setup_user.trim().is_empty() && long && same;
+    th::button(ui, th::Btn::Accent, None, "Créer le compte", Some(w), ok).clicked()
 }
 
 /// A password field in the design's style.
@@ -1196,7 +1354,8 @@ fn open_url(url: &str) {
     let r = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
     } else if cfg!(windows) {
-        std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn()
+        // rundll32 is a GUI program: no console window, unlike `cmd /C start`.
+        host_api::hidden("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };

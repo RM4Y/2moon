@@ -135,6 +135,13 @@ impl HostApi {
     }
 }
 
+/// Whether this computer's host (admin API on `port`) still needs its first account;
+/// `None` when it does not answer. `/api/state` needs no login.
+pub async fn setup_required(port: u16) -> Option<bool> {
+    let v = HostApi::with_login(port).get("/api/state").await.ok()?;
+    v.get("setup_required").and_then(|x| x.as_bool())
+}
+
 // ---------------------------------------------------------------- service
 
 /// How the host runs on this system.
@@ -150,11 +157,64 @@ pub enum ServiceState {
     Unknown,
 }
 
+/// A command line tool started without a console window (Windows: the app is a GUI
+/// program, each console tool would otherwise flash a window on screen).
+pub fn hidden(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 /// The moon-server executable shipped next to this app.
 pub fn server_exe() -> Option<PathBuf> {
     let name = if cfg!(windows) { "moon-server.exe" } else { "moon-server" };
     let p = std::env::current_exe().ok()?.parent()?.join(name);
     p.exists().then_some(p)
+}
+
+/// Where the macOS virtual microphone driver is installed.
+#[cfg(target_os = "macos")]
+pub const MIC_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/2moonMicrophone.driver";
+
+/// The virtual microphone driver shipped with this app (2moon.app/Contents/Resources,
+/// or target/mic-driver when run from a build).
+#[cfg(target_os = "macos")]
+fn bundled_mic_driver() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    [dir.join("../Resources/2moonMicrophone.driver"), dir.join("../mic-driver/2moonMicrophone.driver")].into_iter().find(|p| p.join("Contents/Info.plist").exists())
+}
+
+/// Install (or update) the "2moon Microphone" driver: macOS asks for an
+/// administrator password, then Core Audio restarts (sound cuts for a second).
+#[cfg(target_os = "macos")]
+pub fn install_mic_driver() -> Result<()> {
+    let src = bundled_mic_driver().context("cette copie de 2moon ne contient pas le micro virtuel")?;
+    let src = src.canonicalize()?;
+    let sh = |p: &str| format!("'{}'", p.replace('\'', "'\\''"));
+    let script = format!(
+        "rm -rf {dst} && cp -R {src} {dst} && chown -R root:wheel {dst} && xattr -cr {dst} && killall coreaudiod",
+        dst = sh(MIC_DRIVER_PATH),
+        src = sh(&src.to_string_lossy()),
+    );
+    let apple = format!(
+        "do shell script \"{}\" with administrator privileges with prompt \"2moon veut installer son micro virtuel, pour recevoir le micro des clients.\"",
+        script.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let out = std::process::Command::new("osascript").args(["-e", &apple]).output().context("cannot run osascript")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") {
+            bail!("installation du micro virtuel annulée");
+        }
+        bail!("installation du micro virtuel impossible : {}", err.trim());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -303,7 +363,8 @@ mod svc {
     const NAME: &str = "2moon";
 
     fn sc(args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("sc.exe").args(args).output()?;
+        // The app has no console: without CREATE_NO_WINDOW each call flashes one.
+        let out = super::hidden("sc.exe").args(args).output()?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         if !out.status.success() {
             bail!("{}", text.trim());

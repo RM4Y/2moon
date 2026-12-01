@@ -276,7 +276,32 @@ void main() {
 }
 "#;
 
-/// One byte per texel, laid out like NVENC's input: NV12 (`mode` 0) or planar 4:4:4 (`mode` 1).
+/// HDR10 (same maths as `hdr::P010Frame::from_rgb32_scaled`): the SDR desktop
+/// placed in BT.2020 / PQ with its white at 203 nits, 10-bit limited range, each
+/// value written as 16 bits with the sample in the high bits (P010).
+const HDR10_GLSL: &str = r#"
+uniform int hdr;
+// Linear BT.709 -> BT.2020 (column-major).
+const mat3 TO_2020 = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595);
+vec3 pq_rgb(vec3 c) {
+    vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    vec3 l = clamp(TO_2020 * lin, 0.0, 1.0) * (203.0 / 10000.0);
+    vec3 m = pow(l, vec3(2610.0 / 16384.0));
+    return pow((3424.0 / 4096.0 + 2413.0 / 128.0 * m) / (1.0 + 2392.0 / 128.0 * m), vec3(2523.0 / 32.0));
+}
+// 10-bit code of `v` (offset + scale * v), as a normalised 16-bit value.
+float q10(float v, float off, float scale) { return clamp(floor(off + scale * v + 0.5), 0.0, 1023.0) * 64.0 / 65535.0; }
+float y10(vec3 p) { return q10(dot(vec3(0.2627, 0.6780, 0.0593), p), 64.0, 876.0); }
+// (Cb, Cr) of a 2x2 block: average of its four PQ pixels, as the CPU path does.
+vec2 cbcr10(vec2 corner) {
+    vec3 p = (pq_rgb(at(corner + vec2(0.5, 0.5))) + pq_rgb(at(corner + vec2(1.5, 0.5))) + pq_rgb(at(corner + vec2(0.5, 1.5))) + pq_rgb(at(corner + vec2(1.5, 1.5)))) * 0.25;
+    float y = dot(vec3(0.2627, 0.6780, 0.0593), p);
+    return vec2(q10((p.b - y) / 1.8814, 512.0, 896.0), q10((p.r - y) / 1.4746, 512.0, 896.0));
+}
+"#;
+
+/// One texel per sample, laid out like NVENC's input: NV12 (`mode` 0) or planar
+/// 4:4:4 (`mode` 1); with `hdr`, P010 (16-bit texels, `mode` 0 only).
 const FRAGMENT: &str = r#"#version 330 core
 uniform sampler2D src;
 uniform vec2 size;
@@ -286,11 +311,19 @@ uniform vec4 ku;
 uniform vec4 kv;
 out vec4 o;
 vec3 at(vec2 px) { return texture(src, px / size).rgb; }
+//HDR10
 void main() {
     vec2 p = floor(gl_FragCoord.xy);
     float h = size.y;
     float v;
-    if (mode == 1) {
+    if (hdr == 1) {
+        if (p.y < h) {
+            v = y10(pq_rgb(at(p + 0.5)));
+        } else {
+            vec2 c = cbcr10(vec2(floor(p.x * 0.5) * 2.0, (p.y - h) * 2.0));
+            v = mod(p.x, 2.0) < 0.5 ? c.x : c.y;
+        }
+    } else if (mode == 1) {
         float plane = floor(p.y / h);
         vec3 c = at(vec2(p.x, p.y - plane * h) + 0.5);
         vec4 k = plane < 0.5 ? ky : (plane < 1.5 ? ku : kv);
@@ -310,6 +343,7 @@ void main() {
 
 /// Draws one plane of an NV12 picture into a render target of that plane's size:
 /// `plane` 0, luma (R8); 1, interleaved chroma (GR88: U in red, V in green).
+/// With `hdr`, a P010 picture (R16 and GR1616 layers).
 /// Used for VAAPI surfaces, whose two planes are separate DMA-BUF layers.
 const FRAGMENT_PLANES: &str = r#"#version 330 core
 uniform sampler2D src;
@@ -320,9 +354,12 @@ uniform vec4 ku;
 uniform vec4 kv;
 out vec4 o;
 vec3 at(vec2 px) { return texture(src, px / size).rgb; }
+//HDR10
 void main() {
     vec2 p = floor(gl_FragCoord.xy);
-    if (plane == 0) {
+    if (hdr == 1) {
+        o = plane == 0 ? vec4(y10(pq_rgb(at(p + 0.5))), 0.0, 0.0, 1.0) : vec4(cbcr10(p * 2.0), 0.0, 1.0);
+    } else if (plane == 0) {
         o = vec4(dot(ky.rgb, at(p + 0.5)) + ky.a, 0.0, 0.0, 1.0);
     } else {
         // Chroma of the 2x2 block: sampling its centre averages the four pixels.
@@ -342,7 +379,7 @@ struct Imported {
     size: (u32, u32),
 }
 
-/// The R8 render target matching one encoder input buffer, registered with CUDA.
+/// The R8 (R16 for HDR10) render target matching one encoder input buffer, registered with CUDA.
 struct Target {
     tex: glow::Texture,
     fbo: glow::Framebuffer,
@@ -351,6 +388,7 @@ struct Target {
     width: usize,
     rows: usize,
     yuv444: bool,
+    hdr10: bool,
     dev: u64,
 }
 
@@ -368,9 +406,20 @@ pub struct VaSurface<'a> {
     pub id: u32,
     pub width: usize,
     pub height: usize,
-    /// The exported layers: luma (`R8`), then chroma (`GR88`).
+    /// The exported layers: luma (`R8`), then chroma (`GR88`); in 10-bit (P010),
+    /// `R16` and `GR1616`.
     pub planes: &'a [crate::vaapi::DmaBufPlane],
 }
+
+impl VaSurface<'_> {
+    /// A 10-bit (P010) surface: the picture is written as HDR10.
+    pub fn is_10bit(&self) -> bool {
+        self.planes.first().is_some_and(|p| p.drm_format == DRM_FORMAT_R16)
+    }
+}
+
+/// DRM fourcc of a 16-bit single-channel layer (P010 luma).
+pub const DRM_FORMAT_R16: u32 = fourcc(b"R16 ");
 
 pub struct GpuConverter {
     egl: Egl,
@@ -381,7 +430,7 @@ pub struct GpuConverter {
     gl: glow::Context,
     program: glow::Program,
     vao: glow::VertexArray,
-    uniforms: [Option<glow::UniformLocation>; 6],
+    uniforms: Uniforms,
     imported: HashMap<usize, Imported>,
     target: Option<Target>,
     /// NV12 plane program and the imported VAAPI surfaces (VAAPI only).
@@ -516,13 +565,13 @@ impl GpuConverter {
 
     fn target(&mut self, dst: &CudaInput) -> Result<&Target> {
         let rows = if dst.yuv444 { dst.height * 3 } else { dst.height * 3 / 2 };
-        let ok = self.target.as_ref().is_some_and(|t| t.width == dst.width && t.rows == rows && t.yuv444 == dst.yuv444 && t.dev == dst.dev && t.ctx == dst.ctx);
+        let ok = self.target.as_ref().is_some_and(|t| t.width == dst.width && t.rows == rows && t.yuv444 == dst.yuv444 && t.hdr10 == dst.hdr10 && t.dev == dst.dev && t.ctx == dst.ctx);
         if !ok {
             self.drop_target();
             unsafe {
                 let tex = self.gl.create_texture().map_err(|e| anyhow!(e))?;
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                self.gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::R8, dst.width as i32, rows as i32);
+                self.gl.tex_storage_2d(glow::TEXTURE_2D, 1, if dst.hdr10 { glow::R16 } else { glow::R8 }, dst.width as i32, rows as i32);
                 let fbo = self.gl.create_framebuffer().map_err(|e| anyhow!(e))?;
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                 self.gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
@@ -544,7 +593,7 @@ impl GpuConverter {
                     self.gl.delete_texture(tex);
                     bail!("cuGraphicsGLRegisterImage failed (CUDA error {r})");
                 }
-                self.target = Some(Target { tex, fbo, res, ctx: dst.ctx, width: dst.width, rows, yuv444: dst.yuv444, dev: dst.dev });
+                self.target = Some(Target { tex, fbo, res, ctx: dst.ctx, width: dst.width, rows, yuv444: dst.yuv444, hdr10: dst.hdr10, dev: dst.dev });
             }
         }
         Ok(self.target.as_ref().unwrap())
@@ -568,11 +617,16 @@ impl GpuConverter {
         if !dst.width.is_multiple_of(2) || !dst.height.is_multiple_of(2) {
             bail!("GPU conversion needs even picture sizes");
         }
+        if dst.hdr10 && dst.yuv444 {
+            bail!("HDR10 is 4:2:0 only");
+        }
         let src = self.import(f)?;
         let (fbo, res, ctx, width, rows) = {
             let t = self.target(dst)?;
             (t.fbo, t.res, t.ctx, t.width, t.rows)
         };
+        // Bytes per row of the buffer: 16-bit samples in HDR10 (P010).
+        let row_bytes = if dst.hdr10 { width * 2 } else { width };
         let k = csc.yuv_rows();
         unsafe {
             let gl = &self.gl;
@@ -586,6 +640,7 @@ impl GpuConverter {
             gl.uniform_1_i32(u[0].as_ref(), 0);
             gl.uniform_2_f32(u[1].as_ref(), dst.width as f32, dst.height as f32);
             gl.uniform_1_i32(u[2].as_ref(), dst.yuv444 as i32);
+            gl.uniform_1_i32(u[6].as_ref(), dst.hdr10 as i32);
             for (loc, row) in u[3..].iter().zip(k.iter()) {
                 gl.uniform_4_f32(loc.as_ref(), row[0], row[1], row[2], row[3]);
             }
@@ -621,7 +676,7 @@ impl GpuConverter {
                     dst_device: dst.dev,
                     dst_array: std::ptr::null_mut(),
                     dst_pitch: dst.pitch,
-                    width_in_bytes: width,
+                    width_in_bytes: row_bytes,
                     height: rows,
                 };
                 out = cu(unsafe { (cuda.memcpy_2d)(&c) }, "cuMemcpy2D");
@@ -644,7 +699,7 @@ impl GpuConverter {
             self.drop_va_target(old);
         }
         if dst.planes.len() != 2 {
-            bail!("VAAPI surface with {} layers (NV12 expected)", dst.planes.len());
+            bail!("VAAPI surface with {} layers (NV12 or P010 expected)", dst.planes.len());
         }
         let sizes = [(dst.width, dst.height), (dst.width / 2, dst.height / 2)];
         let mut images = Vec::new();
@@ -736,7 +791,7 @@ impl GpuConverter {
         }
     }
 
-    /// Convert `f` into the VAAPI encoder's NV12 surface `dst`, scaling if sizes
+    /// Convert `f` into the VAAPI encoder's NV12 (or, 10-bit, HDR10 P010) surface `dst`, scaling if sizes
     /// differ. Returns once the GPU is done, so the caller may release the
     /// DMA-BUF and encode the surface.
     pub fn convert_to_surface(&mut self, f: &DmabufFrame, dst: &VaSurface, csc: Csc) -> Result<()> {
@@ -755,6 +810,7 @@ impl GpuConverter {
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
             gl.uniform_1_i32(u[0].as_ref(), 0);
             gl.uniform_2_f32(u[1].as_ref(), w as f32, h as f32);
+            gl.uniform_1_i32(u[6].as_ref(), dst.is_10bit() as i32);
             for (loc, row) in u[3..].iter().zip(k.iter()) {
                 gl.uniform_4_f32(loc.as_ref(), row[0], row[1], row[2], row[3]);
             }
@@ -793,15 +849,15 @@ impl Drop for GpuConverter {
     }
 }
 
-type Uniforms = [Option<glow::UniformLocation>; 6];
+type Uniforms = [Option<glow::UniformLocation>; 7];
 
-/// The NV12 plane program (uniforms: src, size, plane, ky, ku, kv).
+/// The NV12 / P010 plane program (uniforms: src, size, plane, ky, ku, kv, hdr).
 unsafe fn build_planes_program(gl: &glow::Context) -> Result<(glow::Program, Uniforms), String> {
     let program = gl.create_program()?;
     let mut shaders = Vec::new();
-    for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT_PLANES)] {
+    for (kind, src) in [(glow::VERTEX_SHADER, VERTEX.to_string()), (glow::FRAGMENT_SHADER, FRAGMENT_PLANES.replace("//HDR10", HDR10_GLSL))] {
         let s = gl.create_shader(kind)?;
-        gl.shader_source(s, src);
+        gl.shader_source(s, &src);
         gl.compile_shader(s);
         if !gl.get_shader_compile_status(s) {
             return Err(gl.get_shader_info_log(s));
@@ -817,16 +873,16 @@ unsafe fn build_planes_program(gl: &glow::Context) -> Result<(glow::Program, Uni
         gl.detach_shader(program, s);
         gl.delete_shader(s);
     }
-    let u = ["src", "size", "plane", "ky", "ku", "kv"].map(|n| gl.get_uniform_location(program, n));
+    let u = ["src", "size", "plane", "ky", "ku", "kv", "hdr"].map(|n| gl.get_uniform_location(program, n));
     Ok((program, u))
 }
 
 unsafe fn build_program(gl: &glow::Context) -> Result<(glow::Program, glow::VertexArray, Uniforms), String> {
     let program = gl.create_program()?;
     let mut shaders = Vec::new();
-    for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+    for (kind, src) in [(glow::VERTEX_SHADER, VERTEX.to_string()), (glow::FRAGMENT_SHADER, FRAGMENT.replace("//HDR10", HDR10_GLSL))] {
         let s = gl.create_shader(kind)?;
-        gl.shader_source(s, src);
+        gl.shader_source(s, &src);
         gl.compile_shader(s);
         if !gl.get_shader_compile_status(s) {
             return Err(gl.get_shader_info_log(s));
@@ -843,7 +899,7 @@ unsafe fn build_program(gl: &glow::Context) -> Result<(glow::Program, glow::Vert
         gl.delete_shader(s);
     }
     let vao = gl.create_vertex_array()?;
-    let u = ["src", "size", "mode", "ky", "ku", "kv"].map(|n| gl.get_uniform_location(program, n));
+    let u = ["src", "size", "mode", "ky", "ku", "kv", "hdr"].map(|n| gl.get_uniform_location(program, n));
     Ok((program, vao, u))
 }
 

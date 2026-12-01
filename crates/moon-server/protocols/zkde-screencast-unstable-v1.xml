@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Subset (version 1) of KDE's private screencast protocol, as used by KWin. -->
+<!-- Subset (version 2) of KDE's private screencast protocol, as used by KWin. -->
 <protocol name="zkde_screencast_unstable_v1">
-  <interface name="zkde_screencast_unstable_v1" version="1">
+  <interface name="zkde_screencast_unstable_v1" version="2">
     <request name="stream_output">
       <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
       <arg name="output" type="object" interface="wl_output"/>
@@ -13,8 +13,16 @@
       <arg name="pointer" type="uint"/>
     </request>
     <request name="destroy" type="destructor"/>
+    <request name="stream_virtual_output" since="2">
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="name" type="string"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="pointer" type="uint"/>
+    </request>
   </interface>
-  <interface name="zkde_screencast_stream_unstable_v1" version="1">
+  <interface name="zkde_screencast_stream_unstable_v1" version="2">
     <request name="close" type="destructor"/>
     <event name="closed"/>
     <event name="created">

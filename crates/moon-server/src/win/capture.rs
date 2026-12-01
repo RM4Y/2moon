@@ -307,6 +307,8 @@ fn capture_thread(inner: &Inner, output: &str) {
 
 /// The display to capture: its duplication, name and refresh rate.
 fn open_duplication(want: &str) -> Result<(Duplication, String, f64)> {
+    // The session's virtual display (VDD), when there is one.
+    let want = &crate::display::capture_target(want);
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
         let mut a = 0;

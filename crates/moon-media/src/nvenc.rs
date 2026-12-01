@@ -65,9 +65,9 @@ extern "C" {
     fn moon_nvenc_close(e: *mut c_void);
 }
 
-/// The encoder's GPU input buffer: `rows` rows of `width` bytes, `pitch` bytes
+/// The encoder's GPU input buffer: `rows` rows of `width` samples, `pitch` bytes
 /// apart, in CUDA memory of `ctx` (NV12: luma then interleaved chroma; 4:4:4:
-/// Y, U and V planes one after the other).
+/// Y, U and V planes one after the other; HDR10: P010, like NV12 with 16-bit samples).
 #[derive(Clone, Copy, Debug)]
 pub struct CudaInput {
     pub ctx: *mut c_void,
@@ -76,6 +76,8 @@ pub struct CudaInput {
     pub width: usize,
     pub height: usize,
     pub yuv444: bool,
+    /// P010 (16-bit samples, HDR10).
+    pub hdr10: bool,
 }
 
 unsafe impl Send for CudaInput {}
@@ -184,14 +186,14 @@ impl NvencEncoder {
         Ok(EncodedFrame { data, idr: idr != 0 })
     }
 
-    /// Allocate (once) and return the GPU input buffer (8-bit encoders only).
+    /// Allocate (once) and return the GPU input buffer (P010 for an HDR10 encoder).
     pub fn cuda_input(&mut self) -> Result<CudaInput> {
         let (mut ctx, mut dev, mut pitch) = (std::ptr::null_mut(), 0u64, 0usize);
         let mut err = [0 as c_char; 256];
         if unsafe { moon_nvenc_cuda_input(self.e, &mut ctx, &mut dev, &mut pitch, err.as_mut_ptr(), err.len() as c_int) } != 0 {
             bail!("NVENC: {}", err_msg(&err));
         }
-        Ok(CudaInput { ctx, dev, pitch, width: self.width, height: self.height, yuv444: self.yuv444 })
+        Ok(CudaInput { ctx, dev, pitch, width: self.width, height: self.height, yuv444: self.yuv444, hdr10: self.hdr10 })
     }
 
     /// Encode what the GPU input buffer currently holds.

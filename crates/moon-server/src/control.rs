@@ -71,6 +71,14 @@ fn run(host: Arc<Host>, sock: std::net::UdpSocket, make_injector: Box<dyn Fn() -
                     // Tell the client whether the stream is HDR10 (with its metadata).
                     let hdr_msg = if host.hdr_active() {
                         info!("stream is HDR10 (SDR desktop with white at 203 nits)");
+                        // Is the streamed display itself in HDR? Checked aside (kscreen-doctor, D-Bus...).
+                        let output = host.cfg.kwin_output.clone();
+                        std::thread::spawn(move || match crate::display::layout(&output).hdr.as_str() {
+                            "on" => warn!("the streamed display is in HDR, but its picture is captured in 8-bit SDR: HDR content is clipped"),
+                            "off" => info!("the streamed display is SDR (HDR off on it): the HDR10 stream carries the SDR desktop"),
+                            "unsupported" => info!("the streamed display cannot be HDR: the HDR10 stream carries the SDR desktop"),
+                            _ => {}
+                        });
                         moon_media::hdr::HdrMetadata::message(true, Some(&moon_media::hdr::HdrMetadata::sdr_in_hdr10()))
                     } else {
                         moon_media::hdr::HdrMetadata::message(false, None)

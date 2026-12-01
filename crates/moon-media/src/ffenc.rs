@@ -254,6 +254,8 @@ pub struct FfmpegEncoder {
     nv12: bool,
     /// VAAPI (AMD / Intel on Linux): pictures are uploaded to GPU surfaces first.
     hw: Option<HwUpload>,
+    /// 10-bit HDR10 (VAAPI, HEVC Main10 / AV1): P010 surfaces, BT.2020 + PQ.
+    pub hdr10: bool,
 }
 
 /// GPU surfaces a VAAPI encoder reads from: each picture is copied into one.
@@ -272,10 +274,10 @@ impl Drop for HwUpload {
 }
 
 impl HwUpload {
-    /// A VAAPI device and NV12 surface pool of `width` x `height` for `ctx`.
+    /// A VAAPI device and NV12 (P010 with `ten_bit`) surface pool of `width` x `height` for `ctx`.
     /// AVCodecContext.hw_frames_ctx and AVHWFramesContext are not reachable through
     /// AVOptions: their places are those of FFmpeg 8 (checked), the bundled version.
-    unsafe fn new(a: &Api, ctx: *mut c_void, width: usize, height: usize) -> Result<Self> {
+    unsafe fn new(a: &Api, ctx: *mut c_void, width: usize, height: usize, ten_bit: bool) -> Result<Self> {
         if (a.avcodec_version)() >> 16 != 62 {
             bail!("VAAPI encoding needs FFmpeg 8 (libavcodec 62)");
         }
@@ -307,7 +309,7 @@ impl HwUpload {
             // initial_pool_size, format, sw_format, width, height.
             wr_i32(fc.cast(), 56, 8);
             wr_i32(fc.cast(), 60, pix("vaapi"));
-            wr_i32(fc.cast(), 64, pix("nv12"));
+            wr_i32(fc.cast(), 64, pix(if ten_bit { "p010le" } else { "nv12" }));
             wr_i32(fc.cast(), 68, width as i32);
             wr_i32(fc.cast(), 72, height as i32);
             let r = (a.hwframe_ctx_init)(hw.frames);
@@ -382,11 +384,15 @@ impl FfmpegEncoder {
             };
             let bps = bitrate_kbps as u64 * 1000;
             let vaapi = codec.contains("vaapi");
+            if o.hdr10 && (!vaapi || codec.starts_with("h264")) {
+                (a.free_context)(&mut ctx);
+                bail!("{codec}: 10-bit HDR10 through FFmpeg needs VAAPI with HEVC or AV1");
+            }
             let nv12 = codec.contains("qsv") || vaapi;
-            let pix_name = if nv12 { "nv12" } else { "yuv420p" };
+            let pix_name = if o.hdr10 { "p010le" } else if nv12 { "nv12" } else { "yuv420p" };
             let mut hw = None;
             if vaapi {
-                match HwUpload::new(a, ctx, width, height) {
+                match HwUpload::new(a, ctx, width, height, o.hdr10) {
                     Ok(h) => hw = Some(h),
                     Err(e) => {
                         (a.free_context)(&mut ctx);
@@ -425,7 +431,15 @@ impl FfmpegEncoder {
                 crate::frame::Matrix::Bt709 => ("bt709", "bt709", "bt709"),
                 crate::frame::Matrix::Bt2020 => ("bt2020nc", "bt2020", "bt2020-10"),
             };
-            for (k, v) in [("colorspace", cs), ("color_primaries", prim), ("color_trc", trc), ("color_range", if o.csc.full_range { "pc" } else { "tv" })] {
+            // HDR10: BT.2020 primaries and matrix, PQ transfer, limited range.
+            let (cs, prim, trc, range) = if o.hdr10 { ("bt2020nc", "bt2020", "smpte2084", "tv") } else { (cs, prim, trc, if o.csc.full_range { "pc" } else { "tv" }) };
+            if o.hdr10 {
+                // Main10 for HEVC (AV1 takes the depth from the surfaces).
+                if codec.starts_with("hevc") {
+                    let _ = set("profile", "main10");
+                }
+            }
+            for (k, v) in [("colorspace", cs), ("color_primaries", prim), ("color_trc", trc), ("color_range", range)] {
                 if let Err(e) = set(k, v) {
                     debug!("{codec}: {e:#}");
                 }
@@ -475,8 +489,8 @@ impl FfmpegEncoder {
             if r < 0 {
                 bail!("av_frame_get_buffer: {}", err_str(r));
             }
-            info!("hardware encoder {codec} ready ({width}x{height}@{fps}, {bitrate_kbps} kbps)");
-            Ok(Self { ctx, frame, pkt, layout, width, height, force_idr: true, pts: -1, fps: fps.max(1), out: Vec::with_capacity(1 << 20), codec_name: codec.to_string(), nv12, hw })
+            info!("hardware encoder {codec} ready ({width}x{height}@{fps}, {bitrate_kbps} kbps{})", if o.hdr10 { ", 10-bit HDR10" } else { "" });
+            Ok(Self { ctx, frame, pkt, layout, width, height, force_idr: true, pts: -1, fps: fps.max(1), out: Vec::with_capacity(1 << 20), codec_name: codec.to_string(), nv12, hw, hdr10: o.hdr10 })
         }
     }
 
@@ -497,6 +511,9 @@ impl FfmpegEncoder {
             }
             if f.yuv444 {
                 bail!("4:4:4 needs the direct NVENC encoder");
+            }
+            if self.hdr10 {
+                bail!("{} takes 10-bit pictures (encode_p010)", self.codec_name);
             }
             let cw = f.chroma_width();
             let ch = f.chroma_height();
@@ -540,6 +557,49 @@ impl FfmpegEncoder {
                 }
                 None => self.frame,
             };
+            self.send(a, input)
+        }
+    }
+
+    /// Encode a 10-bit HDR10 picture (VAAPI encoder opened with `hdr10`): it is
+    /// uploaded to a P010 surface. `pts90k`: presentation time, 90 kHz.
+    pub fn encode_p010(&mut self, f: &crate::hdr::P010Frame, pts90k: i64) -> Result<EncodedFrame<'_>> {
+        if !self.hdr10 {
+            bail!("{} is not opened for 10-bit input", self.codec_name);
+        }
+        if f.width != self.width || f.height != self.height {
+            bail!("frame size {}x{} does not match encoder {}x{}", f.width, f.height, self.width, self.height);
+        }
+        let a = api()?;
+        let hw = self.hw.as_ref().ok_or_else(|| anyhow!("{} has no VAAPI surfaces", self.codec_name))?;
+        unsafe {
+            let r = (a.frame_make_writable)(self.frame);
+            if r < 0 {
+                bail!("av_frame_make_writable: {}", err_str(r));
+            }
+            let plane_ptr = |plane: usize| (*((self.frame as *const u8).add(FRAME_DATA + plane * 8) as *const *mut u8), rd_i32(self.frame, FRAME_LINESIZE + plane * 4) as usize);
+            // P010: luma, then interleaved chroma, 16-bit samples (value in the high bits).
+            let (dst, ls) = plane_ptr(0);
+            for row in 0..f.height {
+                std::ptr::copy_nonoverlapping(f.y.as_ptr().add(row * f.width) as *const u8, dst.add(row * ls), f.width * 2);
+            }
+            let cw2 = f.width.div_ceil(2) * 2;
+            let (dst, ls) = plane_ptr(1);
+            for row in 0..f.height.div_ceil(2) {
+                std::ptr::copy_nonoverlapping(f.uv.as_ptr().add(row * cw2) as *const u8, dst.add(row * ls), cw2 * 2);
+            }
+            let frames = pts90k * self.fps as i64 / 90_000;
+            self.pts = frames.max(self.pts + 1);
+            (a.frame_unref)(hw.frame);
+            let r = (a.hwframe_get_buffer)(hw.frames, hw.frame, 0);
+            if r < 0 {
+                bail!("av_hwframe_get_buffer: {}", err_str(r));
+            }
+            let r = (a.hwframe_transfer_data)(hw.frame, self.frame, 0);
+            if r < 0 {
+                bail!("upload to VAAPI: {}", err_str(r));
+            }
+            let input = hw.frame;
             self.send(a, input)
         }
     }
@@ -641,7 +701,7 @@ pub struct EncoderOptions {
     pub rfi: bool,
     /// Encode 4:4:4 (direct NVENC, H.264 / HEVC only).
     pub yuv444: bool,
-    /// Encode 10-bit HDR10 from P010 input (direct NVENC, HEVC / AV1 only).
+    /// Encode 10-bit HDR10 from P010 input (HEVC / AV1: direct NVENC or VAAPI).
     pub hdr10: bool,
 }
 
@@ -995,6 +1055,11 @@ impl Drop for FfmpegDecoder {
 /// Check whether an FFmpeg encoder can actually be opened on this machine.
 pub fn probe(codec: &str) -> Result<()> {
     FfmpegEncoder::new(codec, 640, 360, 30, 2000).map(|_| ()).with_context(|| format!("{codec} unavailable"))
+}
+
+/// Whether `codec` (a VAAPI HEVC / AV1 encoder) can encode 10-bit HDR10.
+pub fn probe_hdr10(codec: &str) -> bool {
+    FfmpegEncoder::with_options(codec, 640, 360, 30, 2000, &EncoderOptions { hdr10: true, ..Default::default() }).is_ok()
 }
 
 #[cfg(test)]

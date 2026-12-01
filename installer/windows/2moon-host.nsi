@@ -4,7 +4,9 @@
 ; Installs moon-server.exe and its DLLs in Program Files, registers the "2moon"
 ; Windows service (LocalSystem, starts the host in the signed-in session),
 ; allows it through the firewall, optionally installs the ViGEmBus
-; driver for gamepads, and adds Start menu shortcuts to the admin panel and logs.
+; driver for gamepads, VB-CABLE (VB-Audio, donationware) for the client's
+; microphone and the Virtual Display Driver (MIT) for a display of the client's
+; size, and adds Start menu shortcuts to the admin panel and logs.
 ; The 2moon app (moon-client.exe: client and Host mode, which drives this service)
 ; is installed alongside, with Start menu and desktop shortcuts. (Registry keys and the
 ; install folder keep their "2moon Host" names so updates of earlier hosts work.)
@@ -95,8 +97,24 @@ LangString MSG_VIGEM_PRESENT ${LANG_ENGLISH} "ViGEmBus is already installed."
 LangString MSG_VIGEM_PRESENT ${LANG_FRENCH} "ViGEmBus est déjà installé."
 LangString MSG_VIGEM_INSTALL ${LANG_ENGLISH} "Installing the ViGEmBus driver (virtual gamepads)..."
 LangString MSG_VIGEM_INSTALL ${LANG_FRENCH} "Installation du pilote ViGEmBus (manettes virtuelles)..."
-LangString FINISH_RUN ${LANG_ENGLISH} "Open the admin panel (create the account)"
-LangString FINISH_RUN ${LANG_FRENCH} "Ouvrir le panneau d'administration (créer le compte)"
+LangString MSG_VBCABLE_PRESENT ${LANG_ENGLISH} "VB-CABLE is already installed."
+LangString MSG_VBCABLE_PRESENT ${LANG_FRENCH} "VB-CABLE est déjà installé."
+LangString MSG_VBCABLE_INSTALL ${LANG_ENGLISH} "Installing VB-CABLE (virtual microphone, VB-Audio donationware, www.vb-cable.com)..."
+LangString MSG_VBCABLE_INSTALL ${LANG_FRENCH} "Installation de VB-CABLE (micro virtuel, donationware de VB-Audio, www.vb-cable.com)..."
+LangString NAME_SecVbcable ${LANG_ENGLISH} "Client microphone (VB-CABLE driver)"
+LangString NAME_SecVbcable ${LANG_FRENCH} "Micro des clients (pilote VB-CABLE)"
+LangString DESC_SecVbcable ${LANG_ENGLISH} "VB-CABLE virtual audio cable by VB-Audio (www.vb-cable.com). Lets this PC receive the microphone of 2moon clients (voice chat). VB-CABLE is donationware: all participations are welcome. Windows asks to confirm the driver installation."
+LangString DESC_SecVbcable ${LANG_FRENCH} "Câble audio virtuel VB-CABLE de VB-Audio (www.vb-cable.com). Permet à ce PC de recevoir le micro des clients 2moon (chat vocal). VB-CABLE est un donationware : toute participation est la bienvenue. Windows demande de confirmer l'installation du pilote."
+LangString MSG_VDD_PRESENT ${LANG_ENGLISH} "The Virtual Display Driver is already installed."
+LangString MSG_VDD_PRESENT ${LANG_FRENCH} "Le Virtual Display Driver est déjà installé."
+LangString MSG_VDD_INSTALL ${LANG_ENGLISH} "Installing the Virtual Display Driver (virtual display, MIT licence)..."
+LangString MSG_VDD_INSTALL ${LANG_FRENCH} "Installation du Virtual Display Driver (écran virtuel, licence MIT)..."
+LangString NAME_SecVdd ${LANG_ENGLISH} "Virtual display (Virtual Display Driver)"
+LangString NAME_SecVdd ${LANG_FRENCH} "Écran virtuel (Virtual Display Driver)"
+LangString DESC_SecVdd ${LANG_ENGLISH} "Virtual Display Driver (github.com/VirtualDrivers, MIT licence, signed by SignPath Foundation). During a session the host adds a display of the client's exact resolution and refresh rate, the main one while you play; it disappears afterwards. Windows asks to confirm the driver installation."
+LangString DESC_SecVdd ${LANG_FRENCH} "Virtual Display Driver (github.com/VirtualDrivers, licence MIT, signé par SignPath Foundation). Pendant une session, l'hôte ajoute un écran à la résolution et à la fréquence exactes du client, principal le temps de jouer ; il disparaît ensuite. Windows demande de confirmer l'installation du pilote."
+LangString FINISH_RUN ${LANG_ENGLISH} "Open 2moon (create the host account)"
+LangString FINISH_RUN ${LANG_FRENCH} "Ouvrir 2moon (créer le compte de l'hôte)"
 LangString FINISH_LOGS ${LANG_ENGLISH} "Open the log folder"
 LangString FINISH_LOGS ${LANG_FRENCH} "Ouvrir le dossier des journaux"
 LangString LNK_ADMIN ${LANG_ENGLISH} "2moon Administration"
@@ -175,8 +193,15 @@ Function .onInit
   Call InitFirewallChoice
 FunctionEnd
 
+; The 2moon app opens in Host mode while the host has no account, and creates it
+; there (no browser needed). Started through Explorer so it does not inherit the
+; installer's administrator rights; the web panel stays in the Start menu.
 Function OpenAdmin
-  ExecShell "open" "${ADMIN_URL}"
+  ${If} ${FileExists} "$INSTDIR\moon-client.exe"
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\moon-client.exe"'
+  ${Else}
+    ExecShell "open" "${ADMIN_URL}"
+  ${EndIf}
 FunctionEnd
 
 Function OpenLogs
@@ -317,11 +342,61 @@ Section "$(NAME_SecVigem)" SecVigem
   ${EndIf}
 SectionEnd
 
+; The client's microphone is played into "CABLE Input"; the host makes "CABLE Output"
+; the default microphone during the stream (crates/moon-server/src/win/mic.rs).
+Section "$(NAME_SecVbcable)" SecVbcable
+  SetRegView 64
+  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\VBAudioVACWDM" "ImagePath"
+  ${If} $0 != ""
+    DetailPrint "$(MSG_VBCABLE_PRESENT)"
+  ${Else}
+    ; The whole VB-CABLE package, unmodified (its licence).
+    SetOutPath "$PLUGINSDIR\vbcable"
+    File /r "${STAGE}\vbcable\*"
+    DetailPrint "$(MSG_VBCABLE_INSTALL)"
+    ; -i install, -h no window of its own (Windows still asks to trust the driver).
+    ExecWait '"$PLUGINSDIR\vbcable\VBCABLE_Setup_x64.exe" -i -h' $1
+    DetailPrint "VB-CABLE : code $1"
+    ; VB-Audio asks for a restart to finish the installation.
+    SetRebootFlag true
+    SetOutPath "$INSTDIR"
+  ${EndIf}
+SectionEnd
+
+; The host turns this display on for each session, at the client's size, and off
+; afterwards (crates/moon-server/src/display/win32.rs). Installed off.
+Section "$(NAME_SecVdd)" SecVdd
+  SetRegView 64
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -Command "if (Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $$_.HardwareID -contains 'Root\MttVDD' }) { 'yes' }"`
+  Pop $0
+  Pop $1
+  ${If} $1 != ""
+    DetailPrint "$(MSG_VDD_PRESENT)"
+  ${Else}
+    ; The driver package as released (VirtualDisplayDriver\MttVDD.inf, .dll, .cat) and nefconw.
+    SetOutPath "$PLUGINSDIR\vdd"
+    File /r "${STAGE}\vdd\*"
+    DetailPrint "$(MSG_VDD_INSTALL)"
+    ; Its settings folder, with the default settings (the host writes the client's mode there).
+    CreateDirectory "C:\VirtualDisplayDriver"
+    IfFileExists "C:\VirtualDisplayDriver\vdd_settings.xml" +2
+      CopyFiles /SILENT "$PLUGINSDIR\vdd\VirtualDisplayDriver\vdd_settings.xml" "C:\VirtualDisplayDriver"
+    ExecWait '"$PLUGINSDIR\vdd\nefconw.exe" install "$PLUGINSDIR\vdd\VirtualDisplayDriver\MttVDD.inf" "Root\MttVDD"' $2
+    DetailPrint "Virtual Display Driver : code $2"
+    ; Off until a session needs it (otherwise Windows shows an extra display now).
+    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -Command "Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $$_.HardwareID -contains 'Root\MttVDD' } | Disable-PnpDevice -Confirm:$$false"`
+    Pop $0
+    SetOutPath "$INSTDIR"
+  ${EndIf}
+SectionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecHost} $(DESC_SecHost)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} $(DESC_SecApp)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecFwPublic} $(DESC_SecFwPublic)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecVigem} $(DESC_SecVigem)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVbcable} $(DESC_SecVbcable)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVdd} $(DESC_SecVdd)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; Preselect "public networks" when the previous install had it, and on updates
@@ -372,5 +447,6 @@ Section "Uninstall"
   ; Silent uninstall keeps the configuration (an uninstall + reinstall keeps pairings).
   MessageBox MB_YESNO|MB_DEFBUTTON2 "$(UN_ASK_DATA)" /SD IDNO IDNO +2
   RMDir /r "$APPDATA\2moon"
-  ; ViGEmBus is left installed: other programs may use it (Programs and Features to remove it).
+  ; ViGEmBus, VB-CABLE and the Virtual Display Driver are left installed: other programs
+  ; may use them (Programs and Features / Device Manager to remove them).
 SectionEnd

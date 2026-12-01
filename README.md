@@ -102,6 +102,7 @@ aussitôt de fonctionner.
 | **F** | plein écran |
 | **S** | statistiques (latence, débit, pertes) |
 | **M** | couper le micro |
+| **E** | gestion des écrans : format, résolution, fréquence, couleurs (4:4:4, HDR), mise à l'échelle de l'hôte, recopie, écran principal, disposition |
 
 ## Compatibilité
 
@@ -110,9 +111,14 @@ aussitôt de fonctionner.
 | **Client** | ✅ décodage NVDEC, D3D11VA | ✅ VideoToolbox | ✅ NVDEC, VAAPI |
 | **Hôte** | ✅ NVENC, AMF, Quick Sync · service, écran de connexion et UAC | ✅ VideoToolbox · ScreenCaptureKit | ✅ NVENC, VAAPI · KDE, GNOME, wlroots |
 | **Manettes côté hôte** | ✅ ViGEmBus | — | ✅ uinput |
-| **Micro du client** | client ✅ | client ✅ | client et hôte ✅ |
+| **Micro du client** | client ✅ · hôte ✅ (VB-CABLE, proposé à l'installation) | client ✅ · hôte ✅ (micro virtuel 2moon) | client et hôte ✅ |
 
 Sans GPU compatible, l'encodage et le décodage passent par le processeur (H.264).
+
+Sur un hôte Windows, le micro des clients passe par **VB-CABLE**, un logiciel de VB-Audio
+(www.vb-cable.com) proposé par l'installateur sans modification. VB-CABLE est un donationware :
+toute participation est la bienvenue. L'écran virtuel utilise le
+[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (licence MIT).
 
 ## Compiler depuis les sources
 

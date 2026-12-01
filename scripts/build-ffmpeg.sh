@@ -14,7 +14,10 @@ NVHDR_VERSION=12.1.14.1
 NVHDR_SHA256=043e46265517855f13bcb98b3a225b2761b2a83983b1645fa1d05876f1c3a781
 
 SRC="$ROOT/target/ffmpeg-src"
-OUT="$ROOT/target/ffmpeg-bundle/linux-x86_64"
+# LINUX_ARCH=aarch64: for 64-bit ARM Linux (container in linux/arm64).
+LINUX_ARCH="${LINUX_ARCH:-x86_64}"
+case "$LINUX_ARCH" in aarch64) export DOCKER_DEFAULT_PLATFORM=linux/arm64 ;; *) export DOCKER_DEFAULT_PLATFORM=linux/amd64 ;; esac
+OUT="$ROOT/target/ffmpeg-bundle/linux-$LINUX_ARCH"
 STAMP="$OUT/.built-ffmpeg-$FFMPEG_VERSION-dav1d-$DAV1D_VERSION-nv-$NVHDR_VERSION-enc"
 [ -f "$STAMP" ] && { echo "$OUT (up to date)"; exit 0; }
 

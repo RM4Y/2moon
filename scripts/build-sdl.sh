@@ -8,7 +8,10 @@ SDL_VERSION=3.4.20
 SDL_SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
 
 SRC="$ROOT/target/ffmpeg-src"
-OUT="$ROOT/target/sdl-bundle/linux-x86_64"
+# LINUX_ARCH=aarch64: for 64-bit ARM Linux (container in linux/arm64).
+LINUX_ARCH="${LINUX_ARCH:-x86_64}"
+case "$LINUX_ARCH" in aarch64) export DOCKER_DEFAULT_PLATFORM=linux/arm64 ;; *) export DOCKER_DEFAULT_PLATFORM=linux/amd64 ;; esac
+OUT="$ROOT/target/sdl-bundle/linux-$LINUX_ARCH"
 STAMP="$OUT/.built-sdl-$SDL_VERSION"
 [ -f "$STAMP" ] && { echo "$OUT (up to date)"; exit 0; }
 

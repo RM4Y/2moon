@@ -1,95 +1,160 @@
 //! Client microphone (2moon extension): received over UDP, decoded, played into a
-//! virtual microphone made the default input during the stream.
-//! Created with `pactl` (PulseAudio and PipeWire) on the first packet only.
+//! virtual microphone made the default input during the stream, on the first
+//! packet only.
+//! - Linux: created with `pactl` (PulseAudio and PipeWire).
+//! - macOS: the "2moon Microphone" driver, or BlackHole (see `mac::mic`).
+//! - Windows: VB-CABLE (see `win::mic`).
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use moon_media::opus::{OpusDecoder, StreamLayout};
-use moon_media::pulse::PulseStream;
 use moon_proto::audio::mic;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-const SINK: &str = "2moon_mic_sink";
-const SOURCE: &str = "2moon_mic";
+#[cfg(target_os = "macos")]
+use crate::mac::mic::VirtualMic;
+#[cfg(target_os = "linux")]
+use linux::VirtualMic;
+#[cfg(windows)]
+use crate::win::mic::VirtualMic;
 
-fn pactl(args: &[&str]) -> Result<String> {
-    let out = Command::new("pactl").args(args).env("LC_ALL", "C").output().context("cannot run pactl (install pulseaudio-utils / pipewire-pulseaudio)")?;
-    if !out.status.success() {
-        bail!("pactl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+/// The device the client's microphone is played into; `None` when this host
+/// cannot receive it (macOS / Windows without the driver).
+pub fn device_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return Some("2moon Microphone".into());
+    #[cfg(target_os = "macos")]
+    return VirtualMic::find().map(|(_, name)| name);
+    #[cfg(windows)]
+    return VirtualMic::find().map(|(_, _, name)| name);
+}
+
+/// Whether this host can create the virtual microphone (offered to clients only then).
+pub fn available() -> bool {
+    device_name().is_some()
+}
+
+/// Say once at startup how to get the client microphone, when it is missing.
+pub fn explain_if_unavailable() {
+    #[cfg(target_os = "macos")]
+    if !available() {
+        info!("client microphone: install the virtual microphone from 2moon (Hôte › Informations) to receive it");
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    #[cfg(windows)]
+    if !available() {
+        info!("client microphone: install VB-CABLE (2moon installer, or www.vb-cable.com) to receive it");
+    }
 }
 
-/// The virtual microphone; removed (and the previous default input restored) on drop.
-struct VirtualMic {
-    modules: Vec<String>,
-    previous_source: Option<String>,
-}
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::process::Command;
 
-impl VirtualMic {
-    fn create() -> Result<Self> {
-        remove_stale();
-        let previous_sink = pactl(&["get-default-sink"]).ok();
-        let previous_source = pactl(&["get-default-source"]).ok().filter(|s| s != SOURCE);
-        let mut m = Self { modules: Vec::new(), previous_source };
-        m.modules.push(pactl(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={SINK}"),
-            "rate=48000",
-            "channels=1",
-            r#"sink_properties="device.description=\"2moon - micro du client\"""#,
-        ])?);
-        m.modules.push(pactl(&[
-            "load-module",
-            "module-remap-source",
-            &format!("master={SINK}.monitor"),
-            &format!("source_name={SOURCE}"),
-            "channels=1",
-            "channel_map=mono",
-            r#"source_properties="device.description=\"2moon Microphone\"""#,
-        ])?);
-        // A new sink may become the default output: keep the user's.
-        if let Some(s) = previous_sink.filter(|s| s != SINK) {
-            let _ = pactl(&["set-default-sink", &s]);
+    use anyhow::{bail, Context, Result};
+    use moon_media::pulse::PulseStream;
+    use moon_proto::audio::mic;
+    use tracing::{debug, info, warn};
+
+    const SINK: &str = "2moon_mic_sink";
+    const SOURCE: &str = "2moon_mic";
+
+    fn pactl(args: &[&str]) -> Result<String> {
+        let out = Command::new("pactl").args(args).env("LC_ALL", "C").output().context("cannot run pactl (install pulseaudio-utils / pipewire-pulseaudio)")?;
+        if !out.status.success() {
+            bail!("pactl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
-        pactl(&["set-default-source", SOURCE])?;
-        info!("virtual microphone \"2moon Microphone\" created and set as default input (was {:?})", m.previous_source);
-        Ok(m)
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
-}
 
-impl Drop for VirtualMic {
-    fn drop(&mut self) {
-        // Restore the previous default input, unless the user picked another one meanwhile.
-        if let (Some(prev), Ok(cur)) = (&self.previous_source, pactl(&["get-default-source"])) {
-            if cur == SOURCE {
-                let _ = pactl(&["set-default-source", prev]);
+    /// The virtual microphone; removed (and the previous default input restored) on drop.
+    pub struct VirtualMic {
+        out: Option<PulseStream>,
+        modules: Vec<String>,
+        previous_source: Option<String>,
+    }
+
+    impl VirtualMic {
+        pub fn create() -> Result<Self> {
+            remove_stale();
+            let previous_sink = pactl(&["get-default-sink"]).ok();
+            let previous_source = pactl(&["get-default-source"]).ok().filter(|s| s != SOURCE);
+            let mut m = Self { out: None, modules: Vec::new(), previous_source };
+            m.modules.push(pactl(&[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={SINK}"),
+                "rate=48000",
+                "channels=1",
+                r#"sink_properties="device.description=\"2moon - micro du client\"""#,
+            ])?);
+            m.modules.push(pactl(&[
+                "load-module",
+                "module-remap-source",
+                &format!("master={SINK}.monitor"),
+                &format!("source_name={SOURCE}"),
+                "channels=1",
+                "channel_map=mono",
+                r#"source_properties="device.description=\"2moon Microphone\"""#,
+            ])?);
+            // A new sink may become the default output: keep the user's.
+            if let Some(s) = previous_sink.filter(|s| s != SINK) {
+                let _ = pactl(&["set-default-sink", &s]);
             }
+            pactl(&["set-default-source", SOURCE])?;
+            m.out = Some(PulseStream::playback_to(SINK, "2moon client microphone", mic::SAMPLE_RATE, 1, 30)?);
+            info!("virtual microphone \"2moon Microphone\" created and set as default input (was {:?})", m.previous_source);
+            Ok(m)
         }
-        for id in self.modules.iter().rev() {
-            if let Err(e) = pactl(&["unload-module", id]) {
-                warn!("cannot remove the virtual microphone: {e:#}");
-            }
-        }
-        info!("virtual microphone removed, default input restored");
-    }
-}
 
-/// Remove modules left behind by a previous run that did not exit cleanly.
-fn remove_stale() {
-    let Ok(list) = pactl(&["list", "short", "modules"]) else { return };
-    for line in list.lines() {
-        let mut f = line.split('\t');
-        let (Some(id), Some(_name), Some(args)) = (f.next(), f.next(), f.next()) else { continue };
-        if args.contains(&format!("sink_name={SINK}")) || args.contains(&format!("source_name={SOURCE}")) {
-            debug!("removing stale virtual microphone module {id}");
-            let _ = pactl(&["unload-module", id]);
+        fn out(&mut self) -> &mut PulseStream {
+            self.out.as_mut().expect("opened in create")
+        }
+
+        pub fn write(&mut self, pcm: &[i16]) -> Result<()> {
+            self.out().write(pcm)
+        }
+
+        pub fn latency_us(&mut self) -> u64 {
+            self.out().latency_us()
+        }
+
+        pub fn flush(&mut self) {
+            self.out().flush()
+        }
+    }
+
+    impl Drop for VirtualMic {
+        fn drop(&mut self) {
+            drop(self.out.take());
+            // Restore the previous default input, unless the user picked another one meanwhile.
+            if let (Some(prev), Ok(cur)) = (&self.previous_source, pactl(&["get-default-source"])) {
+                if cur == SOURCE {
+                    let _ = pactl(&["set-default-source", prev]);
+                }
+            }
+            for id in self.modules.iter().rev() {
+                if let Err(e) = pactl(&["unload-module", id]) {
+                    warn!("cannot remove the virtual microphone: {e:#}");
+                }
+            }
+            info!("virtual microphone removed, default input restored");
+        }
+    }
+
+    /// Remove modules left behind by a previous run that did not exit cleanly.
+    fn remove_stale() {
+        let Ok(list) = pactl(&["list", "short", "modules"]) else { return };
+        for line in list.lines() {
+            let mut f = line.split('\t');
+            let (Some(id), Some(_name), Some(args)) = (f.next(), f.next(), f.next()) else { continue };
+            if args.contains(&format!("sink_name={SINK}")) || args.contains(&format!("source_name={SOURCE}")) {
+                debug!("removing stale virtual microphone module {id}");
+                let _ = pactl(&["unload-module", id]);
+            }
         }
     }
 }
@@ -140,7 +205,7 @@ fn run(sock: &UdpSocket, client_ip: IpAddr, cipher: moon_proto::audio::AudioCiph
 
     let mut dec = OpusDecoder::new(StreamLayout::mono(), mic::SAMPLE_RATE)?;
     let mut pcm = Vec::new();
-    let mut device: Option<(VirtualMic, PulseStream)> = None;
+    let mut device: Option<VirtualMic> = None;
     let mut next_seq: Option<u16> = None;
     let mut packets = 0u64;
     while !stop.load(Ordering::Relaxed) {
@@ -154,11 +219,9 @@ fn run(sock: &UdpSocket, client_ip: IpAddr, cipher: moon_proto::audio::AudioCiph
         }
         let Some((seq, _ts, opus)) = mic::open(&cipher, &buf[..n]) else { continue };
         if device.is_none() {
-            let vm = VirtualMic::create()?;
-            let out = PulseStream::playback_to(SINK, "2moon client microphone", mic::SAMPLE_RATE, 1, 30)?;
-            device = Some((vm, out));
+            device = Some(VirtualMic::create()?);
         }
-        let (_, out) = device.as_mut().unwrap();
+        let out = device.as_mut().unwrap();
         // Conceal a few lost packets; ignore late / duplicated ones.
         if let Some(exp) = next_seq {
             let gap = seq.wrapping_sub(exp);

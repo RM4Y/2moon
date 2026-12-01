@@ -354,6 +354,7 @@ async fn handle(admin: Arc<Admin>, req: Request<Incoming>, peer: SocketAddr) -> 
                     "live": live,
                     "pending": host.pending_requests.lock().unwrap().iter().map(|(n, a)| json!({"name": n, "address": a})).collect::<Vec<_>>(),
                     "input_events": host.input_events.load(std::sync::atomic::Ordering::Relaxed),
+                    "mic": {"enabled": host.mic_enabled(), "device": crate::mic::device_name()},
                 }),
             )
         }

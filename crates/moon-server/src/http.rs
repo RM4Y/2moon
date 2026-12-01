@@ -172,6 +172,19 @@ fn reply(status: StatusCode, body: String) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+fn json(v: &impl serde::Serialize) -> Response<Full<Bytes>> {
+    json_status(StatusCode::OK, v)
+}
+
+fn json_status(status: StatusCode, v: &impl serde::Serialize) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .header("Connection", "close")
+        .body(Full::new(Bytes::from(serde_json::to_string(v).unwrap_or_default())))
+        .unwrap()
+}
+
 fn ok(x: xml::Response) -> Response<Full<Bytes>> {
     reply(StatusCode::OK, x.build())
 }
@@ -220,6 +233,43 @@ async fn handle(host: Arc<Host>, req: Request<Incoming>, mut ctx: Ctx) -> Respon
                 let _ = host.remove_paired(c);
             }
             ok(xml::Response::ok())
+        }
+        // 2moon clients: the display menu shown during a session.
+        "/2moon/displays" => json(&crate::display::layout(&host.cfg.kwin_output)),
+        "/2moon/displays/scale" => {
+            let pct: u32 = q.get("pct").and_then(|v| v.parse().ok()).unwrap_or(0);
+            match tokio::task::block_in_place(|| crate::display::set_scale(&host.cfg.kwin_output, pct)) {
+                Ok(()) => json(&crate::display::layout(&host.cfg.kwin_output)),
+                Err(e) => {
+                    warn!("display scale: {e:#}");
+                    let mut l = crate::display::layout(&host.cfg.kwin_output);
+                    l.reason = format!("{e:#}");
+                    json_status(StatusCode::INTERNAL_SERVER_ERROR, &l)
+                }
+            }
+        }
+        "/2moon/displays/apply" => {
+            let flag = |k: &str| q.get(k).is_some_and(|v| v == "1");
+            let positions: Vec<(u32, f64, f64)> = q
+                .get("pos")
+                .map(|p| {
+                    p.split(';')
+                        .filter_map(|e| {
+                            let mut f = e.split(':');
+                            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match tokio::task::block_in_place(|| crate::display::set_layout(&host.cfg.kwin_output, flag("mirror"), flag("main"), &positions)) {
+                Ok(()) => json(&crate::display::layout(&host.cfg.kwin_output)),
+                Err(e) => {
+                    warn!("display layout: {e:#}");
+                    let mut l = crate::display::layout(&host.cfg.kwin_output);
+                    l.reason = format!("{e:#}");
+                    json_status(StatusCode::INTERNAL_SERVER_ERROR, &l)
+                }
+            }
         }
         "/appasset" => match q.get("appid").and_then(|a| a.parse().ok()).and_then(|id| host.apps.cover(id)) {
             Some(png) => Response::builder()
@@ -362,7 +412,10 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
         client_ip: canonical_ip(ctx.peer.ip()),
         ss_ping_payload: rand_alnum16(),
         control_connect_data: rand::random(),
+        mirror_host_screen: q.get("2moonMirror").is_some_and(|v| v == "1"),
     };
+    // 2moon clients: their screen's scale, so the virtual display matches it.
+    crate::display::set_client_scale(q.get("2moonScale").and_then(|v| v.parse().ok()).unwrap_or(0));
     info!("{} app {app_id} at {width}x{height}@{fps} for {}", if resume { "Resuming" } else { "Launching" }, session.client_ip);
     host.set_session(Some(session));
     if !resume {

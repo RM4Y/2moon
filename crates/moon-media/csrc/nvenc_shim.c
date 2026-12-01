@@ -373,13 +373,9 @@ int moon_nvenc_encode_p010(MoonNvenc *e, const uint16_t *y, const uint16_t *uv, 
 }
 
 /* GPU input: a CUDA buffer that the caller fills on the GPU
- * (NV12 for 4:2:0, three full planes for 4:4:4, rows `pitch` bytes apart),
+ * (NV12 for 4:2:0, three full planes for 4:4:4, P010 for HDR10, rows `pitch` bytes apart),
  * registered once with NVENC. Returns the CUDA context, device pointer and pitch. */
 int moon_nvenc_cuda_input(MoonNvenc *e, void **ctx, unsigned long long *dev, size_t *pitch, char *err, int errlen) {
-    if (e->hdr10) {
-        set_err(err, errlen, "GPU input is 8-bit only");
-        return -1;
-    }
     if (!e->dev) {
         CUresult (*cuMemAllocPitch)(CUdeviceptr *, size_t *, size_t, size_t, unsigned) = dlsym(e->cuda_lib, "cuMemAllocPitch_v2");
         e->cuMemFree = dlsym(e->cuda_lib, "cuMemFree_v2");
@@ -392,7 +388,8 @@ int moon_nvenc_cuda_input(MoonNvenc *e, void **ctx, unsigned long long *dev, siz
         size_t rows = e->yuv444 ? (size_t)e->height * 3 : (size_t)e->height * 3 / 2;
         CUcontext popped;
         e->cuCtxPushCurrent(e->ctx);
-        CUresult r = cuMemAllocPitch(&e->dev, &e->dev_pitch, (size_t)e->width, rows, 16);
+        size_t row_bytes = (size_t)e->width * (e->hdr10 ? 2 : 1);
+        CUresult r = cuMemAllocPitch(&e->dev, &e->dev_pitch, row_bytes, rows, 16);
         e->cuCtxPopCurrent(&popped);
         if (r) {
             e->dev = 0;
@@ -406,7 +403,7 @@ int moon_nvenc_cuda_input(MoonNvenc *e, void **ctx, unsigned long long *dev, siz
         rr.height = (uint32_t)e->height;
         rr.pitch = (uint32_t)e->dev_pitch;
         rr.resourceToRegister = (void *)(uintptr_t)e->dev;
-        rr.bufferFormat = e->yuv444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_NV12;
+        rr.bufferFormat = e->hdr10 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : e->yuv444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_NV12;
         rr.bufferUsage = NV_ENC_INPUT_IMAGE;
         NVENCSTATUS st = e->fn.nvEncRegisterResource(e->enc, &rr);
         if (st != NV_ENC_SUCCESS) {

@@ -45,7 +45,13 @@ choisi (celui par défaut, ou un micro précis choisi dans les Réglages) en
 Opus mono 48 kHz, chiffré avec la clé de session, sur le port UDP base + 12 (48001).
 L'hôte crée alors un micro virtuel « 2moon Microphone » (PipeWire/PulseAudio, via
 `pactl`), le met comme entrée par défaut pendant le stream, puis restaure l'ancienne
-entrée et le supprime à la fin. Ctrl+Alt+Maj+M (Ctrl+Option+Cmd+M sur macOS) coupe/réactive le micro. Les autres clients
+entrée et le supprime à la fin. macOS et Windows n'ont pas de micro virtuel intégré :
+l'hôte joue le micro dans un micro virtuel : sur macOS, le pilote « 2moon Microphone »
+(tiré de BlackHole, installé depuis l'app : Hôte › Informations), ou BlackHole s'il est
+déjà là ; sur Windows, **VB-CABLE** de VB-Audio (www.vb-cable.com, donationware),
+proposé par l'installateur. Il le met comme micro par défaut pendant le stream, puis
+restaure l'ancien. Sans câble, l'hôte ne propose pas le
+micro (il le propose dès qu'un câble est installé, sans redémarrage). Ctrl+Alt+Maj+M (Ctrl+Option+Cmd+M sur macOS) coupe/réactive le micro. Les autres clients
 GameStream ignorent l'extension. `--no-mic` la désactive sur l'hôte.
 
 **Encodeur** : `auto` choisit NVIDIA (NVENC) s'il est là, sinon **AMD ou Intel via
@@ -76,8 +82,10 @@ client dans la console de l'hôte, ou `curl 'http://127.0.0.1:47989/pin?pin=1234
 
 **Panneau d'administration web** : `http://127.0.0.1:47990/` sur l'hôte, ou
 `http://<hôte>:47990/` depuis le réseau local (port de base + 1,
-`--admin-port`, `--no-admin` pour le désactiver). À la première ouverture, créez le
-compte administrateur avec le jeton affiché dans le journal du serveur. On y suit la
+`--admin-port`, `--no-admin` pour le désactiver). Le compte administrateur se crée
+dans l'application 2moon, en mode Hôte (elle s'y ouvre d'elle-même tant qu'il n'existe
+pas), sur tous les systèmes ; depuis un autre appareil, le panneau web demande le jeton
+affiché dans le journal du serveur. On y suit la
 session en direct (images/s, débit, temps d'encodage), on saisit le PIN d'appairage
 dans quatre cases, on révoque les appareils appairés et on lit le journal. Même thème
 que le client. Jamais joignable par l'accès à distance.
@@ -138,10 +146,17 @@ Options de `stream` : `--codec auto|h264|hevc|av1`, `--software-decode`,
 
 Raccourcis dans la fenêtre : **Ctrl+Alt+Shift+Q** revenir à l'accueil, **+Z** libérer / recapturer
 la souris (capturée par défaut : mode relatif, pour les jeux), **+F** plein écran, **+S** statistiques,
-**+M** couper le micro. Les lettres sont celles inscrites sur les touches (AZERTY
+**+M** couper le micro, **+E** gestion des écrans (format, résolution, fréquence et couleurs 4:4:4 / HDR du stream, mise à
+l'échelle de l'hôte, recopie, écran principal, disposition ; tout est retenu par hôte). Les lettres sont celles inscrites sur les touches (AZERTY
 compris) ; les touches envoyées à l'hôte gardent leur position physique.
-Sur macOS, les raccourcis sont **Ctrl+Option+Cmd+lettre** (Ctrl+Option+Cmd+Q, +Z, +F, +S, +M) ;
+Sur macOS, les raccourcis sont **Ctrl+Option+Cmd+lettre** (Ctrl+Option+Cmd+Q, +Z, +F, +S, +M, +E) ;
 la touche Cmd seule est envoyée à l'hôte comme touche Windows.
+
+Menu des écrans (**+E**, hôte 2moon) : recopie des écrans de l'hôte, écran 2moon principal ou
+non, et disposition des écrans à la souris, appliquée avec **Appliquer**. L'écran 2moon est
+l'écran virtuel (macOS, GNOME, KDE, Windows avec le Virtual Display Driver) ou, sinon, l'écran capturé. Recopie : macOS et Windows
+toujours ; GNOME si les écrans ont un mode de la taille du client ; KDE en donnant à chaque écran
+la taille de l'écran virtuel. La disposition d'origine revient à la fin de la session.
 
 Décodage : NVDEC (GPU NVIDIA) pour H.264/HEVC/AV1, sinon OpenH264 (H.264) ou dav1d (AV1).
 
@@ -220,7 +235,15 @@ moon-server --video screen --audio desktop
   pour qu'elles restent valables d'une version à l'autre.
 - ScreenCaptureKit livre les images à la taille du stream (mise à l'échelle sur le GPU) et
   seulement quand l'écran change.
-- Pas encore de micro du client ni de manettes virtuelles sur macOS.
+- Résolution native : pendant une session, un **écran virtuel** à la taille et à la fréquence
+  exactes du client (2400×1080 à 120 Hz, 4K en Retina…) s'ajoute en écran secondaire, à
+  droite des écrans du Mac (le client 2moon l'y place au début du stream, sauf disposition
+  enregistrée avec le menu des écrans). Il est tenu par un petit processus enfant
+  (`moon-server --2moon-virtual-display`) : à la fin de la session, ou si l'hôte s'arrête
+  brutalement, il disparaît et macOS remet les écrans comme avant. Si l'écran virtuel est
+  refusé, l'écran du Mac prend un de ses propres modes à la bonne taille, sinon l'image est
+  mise à l'échelle.
+- Pas encore de manettes virtuelles sur macOS. Le micro du client demande le micro virtuel 2moon (Hôte › Informations).
 - Dossier d'état : `~/Library/Application Support/2moon-server`.
 
 ## Architecture
@@ -296,8 +319,8 @@ connexion, et suit les changements de session.
   qu'elles ont lancé (objet job).
 - Données : `C:\ProgramData\2moon` (SYSTEM et administrateurs uniquement) ; journaux dans
   `logs\` ; options supplémentaires de l'hôte dans `host-args.txt` (une par ligne).
-- Le premier compte du panneau d'administration se crée sans jeton depuis le PC hôte
-  lui-même (`http://127.0.0.1:47990/`).
+- Le premier compte se crée dans l'application 2moon, sur le PC hôte (mode Hôte), sans
+  passer par le navigateur. L'installateur ouvre l'application à la fin.
 - `moon-server.exe --install-service` / `--uninstall-service` (ce que fait l'installateur).
 - Pare-feu : l'hôte est autorisé sur les réseaux **privés et de domaine** ; le composant
   « Autoriser sur les réseaux publics » l'étend aux réseaux publics (coché d'office lors
@@ -362,9 +385,11 @@ scripts/e2e.sh                     # 25 vérifications bout en bout client ↔ h
 ## Limites connues
 
 - Capture : KWin, portail XDG ou PipeWire (Wayland). Pas de capture X11/KMS.
-- Hôte macOS : pas de micro du client ni de manettes virtuelles.
+- Hôte macOS : pas de manettes virtuelles ; le micro du client demande le micro virtuel 2moon.
 - Hôte Windows : capture et conversion des couleurs par le processeur (pas encore de
-  copie zéro), pas de micro du client, pas de 4:4:4 ni de HDR, pas de RFI.
+  copie zéro), pas de 4:4:4 ni de HDR, pas de RFI ; le micro du client demande VB-CABLE ;
+  l'écran virtuel demande le Virtual Display Driver (proposé par l'installateur) et
+  ajoute quelques secondes au lancement (le pilote redémarre avec le mode du client).
 - Hôte AMD / Intel (VAAPI, AMF, Quick Sync) : pas de RFI, de 4:4:4 ni de HDR (NVENC
   direct uniquement). HEVC/AV1 selon le GPU. Côté client : NVDEC (NVIDIA), VAAPI
   (Intel/AMD) ou le processeur.

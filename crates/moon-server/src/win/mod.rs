@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod capture;
 pub mod input;
+pub mod mic;
 pub mod service;
 pub mod session;
 pub mod tray;

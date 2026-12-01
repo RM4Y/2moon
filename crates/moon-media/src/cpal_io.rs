@@ -79,6 +79,34 @@ impl CpalOutput {
         })
     }
 
+    /// Playback of `channels`@`rate` interleaved i16 on the output device whose
+    /// backend id is `id` (see [`devices`]), in the device's own format.
+    pub fn open_device(id: &str, rate: u32, channels: u8) -> Result<Self> {
+        let dev = cpal::default_host()
+            .output_devices()?
+            .find(|d| d.id().is_ok_and(|i| i.id() == id))
+            .ok_or_else(|| anyhow!("audio output device {id} not found"))?;
+        let def = dev.default_output_config()?;
+        let cfg = def.config();
+        let shared: Shared = Default::default();
+        let stream = match def.sample_format() {
+            SampleFormat::I16 => start::<i16>(&dev, &cfg, shared.clone())?,
+            SampleFormat::F32 => start::<f32>(&dev, &cfg, shared.clone())?,
+            f => bail!("unsupported output sample format {f:?}"),
+        };
+        let dev_ch = cfg.channels as usize;
+        Ok(Self {
+            _stream: stream,
+            shared,
+            conv: Converter::new(channels as usize, rate, dev_ch, cfg.sample_rate),
+            rate: cfg.sample_rate,
+            channels: dev_ch,
+            max_frames: cfg.sample_rate as usize / 5,
+            tmp: Vec::new(),
+            out: Vec::new(),
+        })
+    }
+
     pub fn write(&mut self, pcm: &[i16]) -> Result<()> {
         self.tmp.clear();
         self.tmp.extend(pcm.iter().map(|s| *s as f32 / 32768.0));
@@ -146,6 +174,19 @@ pub fn input_devices() -> Vec<crate::audio_io::InputDevice> {
         let id = d.id().ok()?.to_string();
         let label = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| id.clone());
         Some(crate::audio_io::InputDevice { id, label })
+    })
+    .collect()
+}
+
+/// Playback (`output`) or recording devices as (backend id, name): the id is the
+/// CoreAudio UID on macOS, the WASAPI endpoint id on Windows.
+pub fn devices(output: bool) -> Vec<(String, String)> {
+    let host = cpal::default_host();
+    let Ok(devs) = (if output { host.output_devices() } else { host.input_devices() }) else { return Vec::new() };
+    devs.filter_map(|d| {
+        let id = d.id().ok()?.id().to_string();
+        let name = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| id.clone());
+        Some((id, name))
     })
     .collect()
 }

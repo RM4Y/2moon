@@ -13,6 +13,7 @@ mod mac;
 mod logbuf;
 mod mdns;
 #[cfg(target_os = "linux")]
+mod mutter;
 mod mic;
 #[cfg(target_os = "linux")]
 mod pipewire;
@@ -100,7 +101,8 @@ struct Args {
     /// No remote access (reaching this host from outside without opening ports).
     #[arg(long)]
     no_remote: bool,
-    /// Do not accept the client's microphone (no virtual microphone on this host).
+    /// Do not accept the client's microphone (no virtual microphone on this host;
+    /// macOS needs BlackHole and Windows VB-CABLE to receive it).
     #[arg(long)]
     no_mic: bool,
     /// Measure the KWin capture frame rate for this many seconds, then exit (diagnostics).
@@ -119,6 +121,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Some(r) = win::service::from_args() {
         return r;
+    }
+    // macOS: the process holding a session's virtual display (see `display::mac`).
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(display::CHILD_ARG) {
+        let arg = |n| std::env::args().nth(n).unwrap_or_default();
+        display::child_main(&arg(2), &arg(3), &arg(4));
     }
     run()
 }
@@ -161,8 +169,10 @@ async fn serve(args: Args) -> Result<()> {
     cfg.encoder = args.encoder.clone();
     cfg.nvenc_preset = args.nvenc_preset.clone();
     cfg.kwin_output = args.output.clone();
-    if args.no_mic || cfg!(not(target_os = "linux")) {
+    if args.no_mic {
         cfg.mic_port = None;
+    } else {
+        mic::explain_if_unavailable();
     }
     #[cfg(windows)]
     if cfg.encoder == "auto" {
@@ -191,6 +201,9 @@ async fn serve(args: Args) -> Result<()> {
     if cfg.encoder == "vaapi" {
         cfg.hevc = moon_media::ffenc::probe("hevc_vaapi").is_ok();
         cfg.av1 = moon_media::ffenc::probe("av1_vaapi").is_ok();
+        // HDR10: HEVC Main10 / AV1 10-bit, if the GPU encodes them.
+        cfg.hdr10_hevc = cfg.hevc && moon_media::ffenc::probe_hdr10("hevc_vaapi");
+        cfg.hdr10_av1 = cfg.av1 && moon_media::ffenc::probe_hdr10("av1_vaapi");
     } else if cfg.encoder != "software" && cfg.encoder != "openh264" {
         // Direct NVENC first, then NVENC through FFmpeg.
         let direct = matches!(cfg.encoder.as_str(), "auto" | "nvenc");
@@ -229,6 +242,9 @@ async fn serve(args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    // A virtual display left by a host that died: settings and device put back.
+    #[cfg(windows)]
+    display::startup_cleanup();
     #[cfg(target_os = "linux")]
     if host.cfg.video_source == state::VideoSourceKind::Portal {
         let cap = portal::PortalCapture::open(&host.cfg.state_dir, 60).await?;
@@ -237,8 +253,9 @@ async fn serve(args: Args) -> Result<()> {
     #[cfg(target_os = "linux")]
     if host.cfg.video_source == state::VideoSourceKind::Kwin {
         // Checked now so a missing permission shows at startup; each stream then
-        // opens its own screencast (see PipeWireSource::kwin).
-        drop(kwin::KwinScreencast::start(&args.output)?);
+        // opens its own screencast (see PipeWireSource::kwin). Only the protocol is
+        // checked: a headless host has no output until a session creates its own.
+        kwin::KwinScreencast::check_access()?;
     }
     #[cfg(target_os = "linux")]
     if host.cfg.video_source == state::VideoSourceKind::Pipewire {

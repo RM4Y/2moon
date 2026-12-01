@@ -36,6 +36,14 @@ struct PadFf {
     sent: (u16, u16),
 }
 
+/// Area of the desktop the stream shows, as fractions (left, top, width, height):
+/// a session's virtual monitor. `None`: the whole desktop.
+static ABS_AREA: std::sync::Mutex<Option<(f64, f64, f64, f64)>> = std::sync::Mutex::new(None);
+
+pub fn set_abs_area(area: Option<(f64, f64, f64, f64)>) {
+    *ABS_AREA.lock().unwrap() = area;
+}
+
 pub struct UinputInjector {
     keyboard: VirtualDevice,
     mouse: VirtualDevice,
@@ -315,9 +323,13 @@ impl Injector for UinputInjector {
             }
             Event::MouseRel { dx, dy } => emit(&mut self.mouse, &[ev(EV_REL, REL_X, *dx as i32), ev(EV_REL, REL_Y, *dy as i32)]),
             Event::MouseAbs { x, y, width, height } => {
-                let (w, h) = ((*width).max(1) as i64, (*height).max(1) as i64);
-                let ax = (*x as i64).clamp(0, w - 1) * ABS_RANGE as i64 / (w - 1).max(1);
-                let ay = (*y as i64).clamp(0, h - 1) * ABS_RANGE as i64 / (h - 1).max(1);
+                let (w, h) = ((*width).max(1) as f64, (*height).max(1) as f64);
+                let fx = (*x as f64).clamp(0.0, w - 1.0) / (w - 1.0).max(1.0);
+                let fy = (*y as f64).clamp(0.0, h - 1.0) / (h - 1.0).max(1.0);
+                // The tablet spans the whole desktop: aim inside the captured monitor.
+                let (l, t, aw, ah) = ABS_AREA.lock().unwrap().unwrap_or((0.0, 0.0, 1.0, 1.0));
+                let ax = ((l + fx * aw) * ABS_RANGE as f64).round();
+                let ay = ((t + fy * ah) * ABS_RANGE as f64).round();
                 emit(&mut self.tablet, &[ev(EV_ABS, 0, ax as i32), ev(EV_ABS, 1, ay as i32)]);
             }
             Event::MouseButton { down, button } => {

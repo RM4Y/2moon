@@ -13,7 +13,7 @@ use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObje
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK};
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTUPINFOW,
 };
 
@@ -111,7 +111,8 @@ pub fn open_for_user(target: &str) -> Result<()> {
 }
 
 /// A program started for an app: `cmd /C <command>` in a job object, so stopping
-/// it stops everything it started.
+/// it stops everything it started. `cmd` gets no console window (it used to flash
+/// on screen); the programs it starts open their own windows as usual.
 pub struct UserProcess {
     process: HANDLE,
     job: HANDLE,
@@ -127,7 +128,7 @@ impl UserProcess {
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).context("CreateJobObject")?;
-            let pi = match start_as_user(&format!("\"{comspec}\" /C {command}"), CREATE_SUSPENDED | CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT) {
+            let pi = match start_as_user(&format!("\"{comspec}\" /C {command}"), CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT) {
                 Ok(pi) => pi,
                 Err(e) => {
                     let _ = CloseHandle(job);

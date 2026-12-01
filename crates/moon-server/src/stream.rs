@@ -233,6 +233,8 @@ pub fn start(a: StartArgs) -> Result<StreamHandle> {
 #[allow(clippy::too_many_arguments)]
 fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, peer: Arc<Peer>, stop: Arc<AtomicBool>, idr: Arc<AtomicBool>, invalidate: Arc<Mutex<Option<(u32, u32)>>>, stats: Arc<StreamStats>, live: Arc<Mutex<LiveStats>>) -> Result<()> {
     let fps = p.fps.clamp(1, 240);
+    // Windows: waits of 15.6 ms otherwise, too coarse above 60 fps.
+    let _timer = moon_media::timer::FineTimer::new();
     let mut enc = VideoEncoder::open(
         &p.encoder,
         Codec::from_format(p.video_format),
@@ -274,7 +276,8 @@ fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, p
     let mut gpu: Option<GpuPath> = None;
     let mut dmabuf_formats = Vec::new();
     // MOON_CPU_CONVERT=1 forces the former path (memory buffers, CPU conversion).
-    if frame10.is_none() && std::env::var_os("MOON_CPU_CONVERT").is_none() {
+    // HDR10 too: the GPU writes the 10-bit picture (P010) itself.
+    if std::env::var_os("MOON_CPU_CONVERT").is_none() {
         match GpuPath::new(&mut enc) {
             Some(Ok((g, formats))) => {
                 dmabuf_formats = formats;
@@ -295,6 +298,10 @@ fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, p
     // Each picture is encoded as soon as it arrives, at most `fps` per second.
     // A static screen is re-sent a few times a second so losses get repaired.
     let fast_source = src.source_fps().is_some_and(|r| r == 0.0 || r > fps as f64 * 1.05);
+    // The captured display refreshes slower than asked: it caps the stream.
+    if let Some(r) = src.source_fps().filter(|&r| r > 0.0 && r < fps as f64 * 0.95) {
+        warn!("the captured display refreshes at {r:.0} Hz: the stream gets at most {r:.0} fps instead of {fps} (no virtual display at {fps} Hz on this host?)");
+    }
     info!("video pacing: each picture as it arrives{}", if fast_source { format!(", at most {fps} per second (compositor up to {:.0} fps)", src.source_fps().unwrap_or(0.0)) } else { String::new() });
     let idle_repeat = Duration::from_millis(100).max(period);
     let mut last_encode = Instant::now() - period;
@@ -384,7 +391,7 @@ fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, p
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32;
         let e = match (use_gpu, frame10.as_ref()) {
             (true, _) => gpu.as_mut().unwrap().encode(&mut enc, ts as i64, index.wrapping_add(1))?,
-            (false, Some(f)) => enc.encode_p010(f, index.wrapping_add(1))?,
+            (false, Some(f)) => enc.encode_p010(f, ts as i64, index.wrapping_add(1))?,
             (false, None) => enc.encode(&frame, ts as i64, index.wrapping_add(1))?,
         };
         if e.data.is_empty() {

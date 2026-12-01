@@ -15,6 +15,7 @@ pub mod h264;
 pub mod opus;
 pub mod pulse;
 pub mod resample;
+pub mod timer;
 #[cfg(target_os = "linux")]
 pub mod vaapi;
 #[cfg(not(target_os = "linux"))]

@@ -31,9 +31,16 @@ mod host_ui;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Resolution « Cet écran »: the size and scale of the screen the window is on,
+    /// taken at each launch (`width`/`height` then follow it).
+    pub match_screen: bool,
+    /// Picture format the resolutions are offered in: "native" (this screen's), "16:9", "4:3".
+    pub ratio: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Scale of the host's desktop in percent; 0: automatic (this screen's with « Cet écran »).
+    pub scale: u32,
     pub bitrate_kbps: u32,
     /// "auto", "h264", "hevc", "av1"
     pub codec: String,
@@ -60,11 +67,17 @@ pub struct Settings {
     pub min_latency: bool,
     /// The app shows its Host mode (this computer's host) rather than the client.
     pub host_mode: bool,
+    /// Screens arranged with the display menu, by host (`HostRef::key`): put back at
+    /// the start of each stream.
+    pub display_layouts: std::collections::BTreeMap<String, crate::display_menu::SavedLayout>,
+    /// Scale picked in the display menu for a host's 2moon screen (percent), by host
+    /// (`HostRef::key`): sent at launch instead of this screen's.
+    pub host_scales: std::collections::BTreeMap<String, u32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, fps: 60, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false }
+        Self { match_screen: true, ratio: "native".into(), width: 1920, height: 1080, fps: 60, scale: 0, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false, display_layouts: Default::default(), host_scales: Default::default() }
     }
 }
 
@@ -88,11 +101,14 @@ impl Settings {
             _ => None,
         }
     }
-    /// Reasonable default bitrate: 20 Mbit/s for 1080p60, scaled with the resolution and
-    /// frame rate, plus 50 % for 4:4:4 (twice the colour samples) and 25 % for HDR (10-bit).
+    /// Reasonable default bitrate: 20 Mbit/s for 1080p60 in H.264, scaled with the resolution and
+    /// frame rate, plus 50 % for 4:4:4 (twice the colour samples) and 25 % for HDR (10-bit),
+    /// less for HEVC (×0.7) and AV1 (×0.6). Codec "auto": the H.264 value, adjusted to
+    /// the codec picked when the stream starts.
     fn suggested_bitrate(&self) -> u32 {
         let px = (self.width * self.height) as f64 / (1920.0 * 1080.0);
         let mut f = px * (self.fps as f64 / 60.0).sqrt();
+        f *= self.codec().map_or(1.0, crate::session::codec_bitrate_factor);
         if self.hdr {
             f *= 1.25;
         } else if self.yuv444 {
@@ -131,6 +147,8 @@ enum Msg {
     Cover(String, Option<egui::ColorImage>),
     Started(HostRef, Box<Result<Session>>),
     Quit(Result<()>),
+    /// This computer's host has no account yet: show Host mode to create it.
+    HostSetupNeeded,
 }
 
 enum Screen {
@@ -142,19 +160,32 @@ enum Screen {
     Streaming,
 }
 
+/// State a stream shortcut just changed, shown in the middle of the screen.
+#[derive(Clone, Copy)]
+enum Notice {
+    Mouse { captured: bool },
+    Mic { muted: bool },
+    /// +M with no microphone sent in this stream.
+    NoMic,
+}
+
 struct Stream {
     session: Session,
     host: HostRef,
+    /// The app streamed (to start it again with other settings).
+    app_id: u32,
     /// Relative mouse wanted (on by default; +Z toggles it).
     want_capture: bool,
     /// Relative mouse in effect: wanted and the window focused.
     captured: bool,
     fullscreen: bool,
     pressed: HashSet<u16>,
-    /// When the microphone was last (un)muted, to show a short notice.
-    mic_toast: Option<Instant>,
+    /// Shortcut just used (+Z mouse, +M microphone): shown in the middle for 2 s.
+    notice: Option<(Notice, Instant)>,
     /// (window start, frames presented at start, fps over the last window)
     fps_window: (Instant, u64, f64),
+    /// The same for the frames received from the host: (at start, fps).
+    recv_window: (u64, f64),
     /// Last focus state written to the log (diagnostics).
     dbg_focus: Option<bool>,
 }
@@ -183,6 +214,10 @@ pub struct GuiApp {
     /// Settings: section to scroll to, and where each section was last frame.
     settings_jump: Option<usize>,
     section_tops: [f32; 4],
+    /// Section picked in the side nav (shown as current until the user scrolls),
+    /// and the settings scrolled to the bottom last frame.
+    settings_pick: Option<usize>,
+    settings_bottom: bool,
     /// Height of the pairing / connecting dialog last frame (to place it).
     dialog_h: f32,
     /// Microphones of this machine, listed when the settings open.
@@ -196,6 +231,12 @@ pub struct GuiApp {
     keygrab_tried: bool,
     /// Host mode: pages and data of this computer's host.
     host: host_ui::HostPanel,
+    /// Display menu over the stream (shortcut + E).
+    display_menu: Option<crate::display_menu::DisplayMenu>,
+    /// App of the stream being started.
+    launching_app: u32,
+    /// The stream restarts (display menu): keep the window's full screen state.
+    restart_fullscreen: Option<bool>,
 }
 
 fn cover_key(h: &HostRef, app_id: u32) -> String {
@@ -280,8 +321,8 @@ struct FastMouseState {
     egui: Option<egui::Context>,
 }
 
-/// Letters of our shortcuts (Ctrl+Alt+Shift+…, Ctrl+Option+Cmd+… on macOS): quit, mouse capture, fullscreen, stats, mic.
-const SHORTCUT_LETTERS: [char; 5] = ['q', 'z', 'f', 's', 'm'];
+/// Letters of our shortcuts (Ctrl+Alt+Shift+…, Ctrl+Option+Cmd+… on macOS): quit, mouse capture, fullscreen, stats, mic, display menu.
+const SHORTCUT_LETTERS: [char; 6] = ['q', 'z', 'f', 's', 'm', 'e'];
 
 impl FastMouse {
     /// Shortcuts are recognised (and kept from the host) only while a stream is shown.
@@ -383,11 +424,16 @@ struct FastInputLoop<'a> {
 
 impl winit::application::ApplicationHandler<eframe::UserEvent> for FastInputLoop<'_> {
     fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        crate::screens::scan(el);
         self.app.resumed(el);
     }
 
     fn window_event(&mut self, el: &winit::event_loop::ActiveEventLoop, id: winit::window::WindowId, event: winit::event::WindowEvent) {
         use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+        // Screens may have been plugged, unplugged or changed meanwhile.
+        if matches!(event, WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. }) {
+            crate::screens::scan(el);
+        }
         let fast = match &event {
             WindowEvent::MouseInput { state, button, .. } => {
                 let b = match button {
@@ -511,8 +557,10 @@ impl GuiApp {
         let mut look = Look::new(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
         let (tx, rx) = mpsc::channel();
-        let settings = Settings::load(&store);
-        look.set_host_mode(settings.host_mode, false);
+        let mut settings = Settings::load(&store);
+        // Always open on the Client side (Host only when its account is still to be created).
+        settings.host_mode = false;
+        look.set_host_mode(false, false);
         fast_mouse.set_egui(cc.egui_ctx.clone());
         let app = Self {
             rt: Some(rt),
@@ -533,15 +581,32 @@ impl GuiApp {
             show_add: false,
             settings_jump: None,
             section_tops: [f32::MAX; 4],
+            settings_pick: None,
+            settings_bottom: false,
             dialog_h: 520.0,
             mics: None,
             confirm_forget: None,
             covers: HashMap::new(),
             keygrab: None,
             keygrab_tried: false,
+            display_menu: None,
+            launching_app: 0,
+            restart_fullscreen: None,
             host: Default::default(),
         };
         app.start_discovery(cc.egui_ctx.clone());
+        // The host of this computer was just installed (no account yet): open Host mode
+        // so the account is created here rather than in a browser.
+        if !app.settings.host_mode {
+            let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+            let port = crate::host_api::HostApi::local().map(|a| a.port()).unwrap_or(crate::host_api::DEFAULT_ADMIN_PORT);
+            app.rt().spawn(async move {
+                if crate::host_api::setup_required(port).await == Some(true) {
+                    let _ = tx.send(Msg::HostSetupNeeded);
+                    ctx.request_repaint();
+                }
+            });
+        }
         let mut app = app;
         if let Ok(target) = std::env::var("MOON_GUI_AUTOLAUNCH") {
             let (address, port) = crate::split_host_port(&target);
@@ -764,6 +829,28 @@ impl GuiApp {
     }
 
     fn launch(&mut self, ctx: &egui::Context, h: HostRef, app_id: u32) {
+        self.launch_after(ctx, h, app_id, None);
+    }
+
+    /// Start a stream, once `previous` (the stream it replaces) is stopped.
+    fn launch_after(&mut self, ctx: &egui::Context, h: HostRef, app_id: u32, previous: Option<Session>) {
+        self.launching_app = app_id;
+        // « Cet écran »: the screen the window is on, as it is now.
+        let mut scale_percent = 0;
+        if self.settings.match_screen {
+            let fullscreen = self.restart_fullscreen.unwrap_or(self.settings.fullscreen);
+            if let Some(((w, h), pct)) = crate::screens::this_screen(crate::screens::current(ctx), fullscreen) {
+                (self.settings.width, self.settings.height) = (w, h);
+                scale_percent = pct;
+            }
+        }
+        if self.settings.scale > 0 {
+            scale_percent = self.settings.scale;
+        }
+        // A scale picked in the display menu for this host wins.
+        if let Some(&p) = self.settings.host_scales.get(&h.key()) {
+            scale_percent = p;
+        }
         let s = &self.settings;
         let stream = StreamConfig {
             width: s.width,
@@ -778,7 +865,7 @@ impl GuiApp {
             },
             ..StreamConfig::default()
         };
-        let opts = SessionOptions { stream, app_id: Some(app_id), audio_output: true, decode: true, codec: s.codec(), hw_decode: s.hw_decode, mic: s.mic, mic_device: s.mic_device.clone(), yuv444: s.yuv444, hdr: s.hdr, zero_copy: Some(self.video.zero_copy_flag()) };
+        let opts = SessionOptions { stream, app_id: Some(app_id), audio_output: true, decode: true, codec: s.codec(), hw_decode: s.hw_decode, mic: s.mic, mic_device: s.mic_device.clone(), yuv444: s.yuv444, hdr: s.hdr, zero_copy: Some(self.video.zero_copy_flag()), mirror_host_screen: false, scale_percent, bitrate_follows_codec: s.codec().is_none() && s.bitrate_kbps == s.suggested_bitrate() };
         // Decoded YUV frames go straight to the GPU renderer: no CPU colour conversion.
         let generation = self.video.reset(s.fps, !s.min_latency);
         let (view, sink_ctx) = (self.video.clone(), ctx.clone());
@@ -789,6 +876,9 @@ impl GuiApp {
         let c = client_for(&self.store, &h);
         let (tx, hr) = (self.tx.clone(), h.clone());
         self.rt().spawn(async move {
+            if let Some(p) = previous {
+                let _ = tokio::task::spawn_blocking(move || p.stop()).await;
+            }
             let r = Session::start(&c, opts, sink).await;
             let _ = tx.send(Msg::Started(hr, Box::new(r)));
         });
@@ -804,6 +894,7 @@ impl GuiApp {
     }
 
     fn end_stream(&mut self, ctx: &egui::Context, why: Option<String>) {
+        self.display_menu = None;
         self.fast_mouse.set(None);
         self.fast_mouse.arm(false);
         if let Some(g) = self.keygrab.as_mut() {
@@ -871,25 +962,31 @@ impl GuiApp {
                 }
                 Msg::Started(h, r) => match *r {
                     Ok(session) => {
-                        let fullscreen = self.settings.fullscreen;
+                        let fullscreen = self.restart_fullscreen.take().unwrap_or(self.settings.fullscreen);
                         if fullscreen {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                         }
+                        self.restore_display_layout(ctx, &h);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("2moon — {}", h.name)));
                         self.stream = Some(Stream {
                             session,
                             host: h,
+                            app_id: self.launching_app,
                             want_capture: true,
                             captured: false,
                             fullscreen,
                             pressed: HashSet::new(),
-                            mic_toast: None,
+                            notice: None,
                             fps_window: (Instant::now(), 0, 0.0),
+                            recv_window: (0, 0.0),
                             dbg_focus: None,
                         });
                         self.screen = Screen::Streaming;
                     }
                     Err(e) => {
+                        if self.restart_fullscreen.take() == Some(true) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        }
                         self.toast(format!("Impossible de démarrer le stream : {e:#}"));
                         self.screen = Screen::Home;
                     }
@@ -902,6 +999,15 @@ impl GuiApp {
                     Ok(()) => self.toast("Application fermée sur l'hôte"),
                     Err(e) => self.toast(format!("Échec : {e:#}")),
                 },
+                Msg::HostSetupNeeded => {
+                    // Not while streaming; not saved, the next start shows the usual mode.
+                    if self.stream.is_none() && !self.settings.host_mode {
+                        self.settings.host_mode = true;
+                        self.look.set_host_mode(true, true);
+                        self.host.show_section(host_ui::HostTab::Session);
+                        self.host.dirty_all();
+                    }
+                }
             }
         }
     }
@@ -1112,9 +1218,72 @@ fn seg_row<T: PartialEq + Clone>(ui: &mut egui::Ui, last: bool, label: &str, val
     });
 }
 
+/// Picture format, then the resolutions this screen offers in it (min to max).
+fn resolution_rows(ui: &mut egui::Ui, s: &mut Settings) {
+    use crate::screens::{self, Ratio, THIS_SCREEN};
+    let screen = screens::current(ui.ctx());
+    let before = s.ratio.clone();
+    let ratios = screens::RATIOS.map(|(v, l)| (v.to_string(), l));
+    seg_row(ui, false, "Format d'image", &mut s.ratio, &ratios, false, 0.0);
+    let options = screens::options(Ratio::from_setting(&s.ratio), screen);
+    let list: Vec<(u32, u32)> = options.iter().map(|o| o.0).filter(|&r| r != THIS_SCREEN).collect();
+    // New format, or a size this screen does not offer: the closest one it does.
+    if !s.match_screen && (s.ratio != before || !list.contains(&(s.width, s.height))) {
+        if let Some((w, h)) = screens::closest(&list, (s.width, s.height)) {
+            (s.width, s.height) = (w, h);
+        }
+    }
+    let opts: Vec<((u32, u32), &str)> = options.iter().map(|(r, l)| (*r, l.as_str())).collect();
+    let desc = screens::describe(screen);
+    let mut res = if s.match_screen { THIS_SCREEN } else { (s.width, s.height) };
+    row(ui, false, |ui| {
+        let names: Vec<&str> = opts.iter().map(|o| o.1).collect();
+        let sw = th::segmented_width(ui, &names, true, 0.0);
+        split_row(ui, vec2(sw, 50.0), "Résolution", desc.as_deref(), |ui| {
+            th::segmented(ui, &mut res, &opts, true, 0.0);
+        });
+    });
+    s.match_screen = res == THIS_SCREEN;
+    (s.width, s.height) = match (s.match_screen, screens::this_screen(screen, s.fullscreen)) {
+        (true, Some((size, _))) => size,
+        _ if s.match_screen => (s.width, s.height),
+        _ => res,
+    };
+}
+
+/// Frame rate, with what this screen can show of it.
+fn fps_row(ui: &mut egui::Ui, s: &mut Settings) {
+    let note = crate::screens::fps_note(crate::screens::current(ui.ctx()), s.fps);
+    row(ui, false, |ui| {
+        let labels: Vec<&str> = crate::screens::FPS.iter().map(|o| o.1).collect();
+        let sw = th::segmented_width(ui, &labels, true, 52.0);
+        split_row(ui, vec2(sw, 50.0), "Images par seconde", (!note.is_empty()).then_some(note.as_str()), |ui| {
+            th::segmented(ui, &mut s.fps, &crate::screens::FPS, true, 52.0);
+        });
+    });
+}
+
+/// Scale of the host's desktop (0: automatic, that of this screen with « Cet écran »).
+const SCALES: [(u32, &str); 6] = [(0, "Auto"), (100, "100 %"), (125, "125 %"), (150, "150 %"), (175, "175 %"), (200, "200 %")];
+
+fn scale_row(ui: &mut egui::Ui, s: &mut Settings) {
+    let before = s.scale;
+    row(ui, false, |ui| {
+        let labels: Vec<&str> = SCALES.iter().map(|o| o.1).collect();
+        let sw = th::segmented_width(ui, &labels, true, 0.0);
+        split_row(ui, vec2(sw, 50.0), "Mise à l'échelle", Some("Taille de l'interface de l'hôte. Auto : comme cet écran."), |ui| {
+            th::segmented(ui, &mut s.scale, &SCALES, true, 0.0);
+        });
+    });
+    // A new choice here replaces those made per host in the display menu.
+    if s.scale != before {
+        s.host_scales.clear();
+    }
+}
+
 fn toggle_row(ui: &mut egui::Ui, last: bool, label: &str, desc: &str, value: &mut bool) {
     row(ui, last, |ui| {
-        split_row(ui, vec2(52.0, 30.0), label, Some(desc), |ui| {
+        split_row(ui, vec2(52.0, 30.0), label, (!desc.is_empty()).then_some(desc), |ui| {
             th::switch(ui, value).on_hover_text(label);
         });
     });
@@ -1145,6 +1314,30 @@ fn section(ui: &mut egui::Ui, idx: usize, title: &str, tops: &mut [f32; 4], jump
         *jump = None;
     }
     ui.add_space(32.0);
+}
+
+/// Section a side nav shows as current: the one clicked until the user scrolls;
+/// else, scrolled to the bottom (`bottom`: the view's bottom edge), the last one in
+/// view; else the last one whose top went past `line`.
+pub(super) fn nav_active(ui: &egui::Ui, tops: &[f32], line: f32, bottom: Option<f32>, pick: &mut Option<usize>) -> usize {
+    if ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO || i.pointer.is_decidedly_dragging()) {
+        *pick = None;
+    }
+    if let Some(p) = *pick {
+        return p;
+    }
+    let mut active = 0;
+    for (i, top) in tops.iter().enumerate() {
+        if *top <= line || bottom.is_some_and(|b| *top < b - 40.0) {
+            active = i;
+        }
+    }
+    active
+}
+
+/// The scroll area shows its end.
+pub(super) fn scrolled_to_bottom<R>(out: &egui::scroll_area::ScrollAreaOutput<R>) -> bool {
+    out.content_size.y > out.inner_rect.height() + 1.0 && out.state.clamped_offset().y + out.inner_rect.height() >= out.content_size.y - 2.0
 }
 
 const SECTIONS: [&str; 4] = ["Vidéo", "Audio et micro", "Affichage", "Session"];
@@ -1203,7 +1396,7 @@ impl GuiApp {
         ui.painter().galley(pos2(lr.left() + 66.0, lr.center().y - word.size().y / 2.0), word, th::TEXT);
         if logo.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             if host_mode {
-                self.host.tab = host_ui::HostTab::Session;
+                self.host.show_section(host_ui::HostTab::Session);
             } else {
                 self.screen = Screen::Home;
             }
@@ -1364,7 +1557,7 @@ impl GuiApp {
                         }
                         ui.label(RichText::new("+").font(th::body(13.0)).color(th::MUTED));
                     });
-                    for (k, what) in [("Q", "accueil"), ("Z", "libérer / capturer la souris"), ("F", "plein écran"), ("S", "statistiques"), ("M", "couper le micro")] {
+                    for (k, what) in [("Q", "accueil"), ("Z", "libérer / capturer la souris"), ("F", "plein écran"), ("S", "statistiques"), ("M", "couper le micro"), ("E", "gestion des écrans")] {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             th::kbd(ui, k, false);
@@ -1618,12 +1811,7 @@ impl GuiApp {
 
         // Side navigation: one moon phase per section, new moon to full moon.
         if side {
-            let mut active = 0;
-            for (i, top) in self.section_tops.iter().enumerate() {
-                if *top <= body.top() + 160.0 {
-                    active = i;
-                }
-            }
+            let active = nav_active(ui, &self.section_tops, body.top() + 160.0, self.settings_bottom.then_some(body.bottom()), &mut self.settings_pick);
             let nav = Rect::from_min_max(pos2(x0, body.top() + 64.0 + 150.0), pos2(x0 + 220.0, body.bottom()));
             let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(nav).layout(Layout::top_down(Align::Min)));
             nui.spacing_mut().item_spacing.y = 2.0;
@@ -1641,20 +1829,16 @@ impl GuiApp {
                 p.text(pos2(r.left() + 40.0, r.center().y), egui::Align2::LEFT_CENTER, *label, th::body(15.0), col);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.settings_jump = Some(i);
+                    self.settings_pick = Some(i);
                 }
             }
-            nui.add_space(16.0);
-            nui.allocate_ui_with_layout(vec2(200.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(200.0);
-                th::text(ui, "Une phase de lune par section, de la nouvelle lune à la pleine lune.", th::body(13.0), th::FAINT);
-            });
         }
 
         let scroll = Rect::from_min_max(pos2(main_left, body.top()), body.max);
         let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(scroll).layout(Layout::top_down(Align::Min)));
         let mics = self.mics.get_or_insert_with(moon_media::audio_io::input_devices).clone();
         let (s, tops, jump) = (&mut self.settings, &mut self.section_tops, &mut self.settings_jump);
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut sui, |ui| {
+        let out = egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut sui, |ui| {
             ui.set_width(main_w);
             ui.add_space(110.0);
             th::eyebrow(ui, "Configuration", th::ACCENT);
@@ -1663,29 +1847,27 @@ impl GuiApp {
             ui.add_space(48.0);
 
             section(ui, 0, SECTIONS[0], tops, jump, |ui| {
-                let mut res = (s.width, s.height);
-                let opts = [((1280, 720), "1280×720"), ((1600, 900), "1600×900"), ((1920, 1080), "1920×1080"), ((2560, 1440), "2560×1440"), ((3840, 2160), "3840×2160")];
-                seg_row(ui, false, "Résolution", &mut res, &opts, true, 0.0);
-                (s.width, s.height) = res;
-                seg_row(ui, false, "Images par seconde", &mut s.fps, &[(30, "30"), (60, "60"), (90, "90"), (120, "120"), (144, "144")], true, 56.0);
+                resolution_rows(ui, s);
+                fps_row(ui, s);
+                scale_row(ui, s);
                 row(ui, false, |ui| bitrate_row(ui, s));
                 let codecs = [("auto".to_string(), "Automatique"), ("h264".to_string(), "H.264"), ("hevc".to_string(), "HEVC"), ("av1".to_string(), "AV1")];
                 seg_row(ui, false, "Codec", &mut s.codec, &codecs, false, 0.0);
                 // One or the other: 10-bit 4:4:4 is not part of the protocol.
                 let (was444, washdr) = (s.yuv444, s.hdr);
-                toggle_row(ui, false, "Couleurs 4:4:4", "Texte plus net, plus de débit. H.264 / HEVC si l'hôte le propose. Désactive le HDR.", &mut s.yuv444);
-                toggle_row(ui, false, "HDR / 10 bits", "HEVC ou AV1 · moins d'effets d'escalier · affichée en SDR. Désactive le 4:4:4.", &mut s.hdr);
+                toggle_row(ui, false, "Couleurs 4:4:4", "Texte plus net. Désactive le HDR.", &mut s.yuv444);
+                toggle_row(ui, false, "HDR / 10 bits", "HEVC ou AV1. Désactive le 4:4:4.", &mut s.hdr);
                 if s.yuv444 && !was444 {
                     s.hdr = false;
                 } else if s.hdr && !washdr {
                     s.yuv444 = false;
                 }
                 let gpu_help = if cfg!(windows) {
-                    "Si possible. NVIDIA : NVDEC · Intel / AMD : D3D11VA."
+                    "NVDEC ou D3D11VA."
                 } else if cfg!(target_os = "macos") {
-                    "Si possible. Mac : VideoToolbox."
+                    "VideoToolbox."
                 } else {
-                    "Si possible. NVIDIA : NVDEC · Intel / AMD : VAAPI."
+                    "NVDEC ou VAAPI."
                 };
                 toggle_row(ui, true, "Décodage GPU", gpu_help, &mut s.hw_decode);
             });
@@ -1694,16 +1876,16 @@ impl GuiApp {
                 row(ui, true, |ui| mic_choice(ui, s, &mics));
             });
             section(ui, 2, SECTIONS[2], tops, jump, |ui| {
-                toggle_row(ui, false, "Plein écran au démarrage", "Le stream s'ouvre directement en plein écran.", &mut s.fullscreen);
-                toggle_row(ui, false, "Statistiques pendant le stream", &format!("Affichées en surimpression · {}+S pour basculer.", crate::window::SHORTCUT_LABEL), &mut s.show_stats);
-                toggle_row(ui, false, "Capturer les raccourcis système", "Touche Windows, Alt+Tab, Alt+F4… vont à l'hôte quand le stream a le focus.", &mut s.capture_shortcuts);
+                toggle_row(ui, false, "Plein écran au démarrage", "", &mut s.fullscreen);
+                toggle_row(ui, false, "Statistiques pendant le stream", &format!("{}+S pendant le stream.", crate::window::SHORTCUT_LABEL), &mut s.show_stats);
+                toggle_row(ui, false, "Capturer les raccourcis système", "Alt+Tab, Alt+F4… vont à l'hôte.", &mut s.capture_shortcuts);
                 // One choice for how frames reach the screen (the two flags contradict each other).
                 let mut mode = if s.vsync { 2u8 } else if s.min_latency { 1 } else { 0 };
                 let opts = [(0u8, "Fluide"), (1, "Latence minimale"), (2, "Sans déchirement")];
                 let desc = match mode {
-                    1 => "Chaque image s'affiche dès qu'elle est décodée, sans régulation · peut saccader en Wi-Fi.",
-                    2 => "Synchro verticale (V-Sync) : pas de déchirement, mais une image de latence en plus · appliqué au prochain démarrage.",
-                    _ => "Les images sont régulées pour un rendu régulier, avec très peu de latence en plus.",
+                    1 => "Sans régulation. Peut saccader en Wi-Fi.",
+                    2 => "V-Sync, une image de latence en plus.",
+                    _ => "Images régulées, très peu de latence.",
                 };
                 row(ui, true, |ui| {
                     let labels: Vec<&str> = opts.iter().map(|o| o.1).collect();
@@ -1715,16 +1897,17 @@ impl GuiApp {
                 (s.min_latency, s.vsync) = (mode == 1, mode == 2);
             });
             section(ui, 3, SECTIONS[3], tops, jump, |ui| {
-                toggle_row(ui, true, "Quitter l'application sur l'hôte", "En fermant le stream, l'application lancée sur l'hôte est fermée aussi.", &mut s.quit_app_on_exit);
+                toggle_row(ui, true, "Quitter l'application sur l'hôte", "À la fin du stream.", &mut s.quit_app_on_exit);
             });
 
             // Keyboard shortcuts.
-            let keys: [(&[&str], &str); 5] = [
+            let keys: [(&[&str], &str); 6] = [
                 (&[crate::window::SHORTCUT_KEYS[0], crate::window::SHORTCUT_KEYS[1], crate::window::SHORTCUT_KEYS[2], "Q"], "Revenir à l'accueil"),
                 (&["…", "Z"], "Libérer / capturer la souris"),
                 (&["…", "F"], "Plein écran"),
                 (&["…", "S"], "Statistiques"),
                 (&["…", "M"], "Couper le micro"),
+                (&["…", "E"], "Gestion des écrans"),
             ];
             grid(ui, &keys, 200.0, 12.0, |ui, (ks, what)| {
                 egui::Frame::new().stroke(Stroke::new(1.0, th::BORDER)).corner_radius(14).inner_margin(18).show(ui, |ui| {
@@ -1741,6 +1924,12 @@ impl GuiApp {
             });
             ui.add_space(48.0);
         });
+        self.settings_bottom = scrolled_to_bottom(&out);
+        // The bitrate follows the other options while it is the advised one.
+        let s = &mut self.settings;
+        if before.bitrate_kbps == before.suggested_bitrate() && s.bitrate_kbps == before.bitrate_kbps {
+            s.bitrate_kbps = s.suggested_bitrate();
+        }
         if format!("{:?}", before) != format!("{:?}", self.settings) {
             self.settings.save(&self.store);
         }
@@ -1822,7 +2011,7 @@ impl GuiApp {
 
 /// Microphone: off, the system default, or one of this machine's microphones.
 fn mic_choice(ui: &mut egui::Ui, s: &mut Settings, mics: &[moon_media::audio_io::InputDevice]) {
-    label_desc(ui, "Micro envoyé à l'hôte", Some(&format!("Hôtes 2moon · devient le micro par défaut de l'hôte pendant le stream · {}+M pour le couper.", crate::window::SHORTCUT_LABEL)));
+    label_desc(ui, "Micro envoyé à l'hôte", Some(&format!("Hôtes 2moon. {}+M pour le couper.", crate::window::SHORTCUT_LABEL)));
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing.y = 6.0;
     let w = ui.available_width();
@@ -1854,7 +2043,7 @@ fn mic_choice(ui: &mut egui::Ui, s: &mut Settings, mics: &[moon_media::audio_io:
 /// Bitrate: big value, "advised" chip, log slider.
 fn bitrate_row(ui: &mut egui::Ui, s: &mut Settings) {
     let w = ui.available_width();
-    let left = |ui: &mut egui::Ui| label_desc(ui, "Débit vidéo", Some("Plus haut = plus net, plus de bande passante. Le conseil suit la résolution, les images/s, le 4:4:4 et le HDR."));
+    let left = |ui: &mut egui::Ui| label_desc(ui, "Débit vidéo", Some("Plus haut = plus net. Le conseil suit les autres réglages."));
     let mut right = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         let mbps = s.bitrate_kbps / 1000;
@@ -1914,6 +2103,9 @@ impl GuiApp {
     // ------------------------------------------------------------ streaming
 
     fn stream_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Display menu open: keyboard and mouse stay here, not on the host.
+        let menu_open = self.display_menu.is_some();
+        let mut toggle_menu = false;
         let Some(st) = self.stream.as_mut() else {
             self.screen = Screen::Home;
             return;
@@ -1937,8 +2129,11 @@ impl GuiApp {
         }
         let size = self.video.size();
         if st.fps_window.0.elapsed() >= Duration::from_secs(1) {
+            let secs = st.fps_window.0.elapsed().as_secs_f64();
             let n = self.video.presented();
-            st.fps_window = (Instant::now(), n, n.saturating_sub(st.fps_window.1) as f64 / st.fps_window.0.elapsed().as_secs_f64());
+            let r = st.session.stats.frames_received.load(Ordering::Relaxed);
+            st.recv_window = (r, r.saturating_sub(st.recv_window.0) as f64 / secs);
+            st.fps_window = (Instant::now(), n, n.saturating_sub(st.fps_window.1) as f64 / secs);
         }
 
         let rect = ui.max_rect();
@@ -1962,37 +2157,33 @@ impl GuiApp {
         } else {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "En attente de la première image…", th::body(18.0), th::MUTED);
         }
-        if let Some(t) = st.mic_toast.filter(|t| t.elapsed() < Duration::from_secs(2)) {
-            let muted = st.session.mic_muted.load(Ordering::Relaxed);
-            let (txt, col, ph) = if muted { ("Micro coupé", th::WARN, 0) } else { ("Micro actif", th::ACCENT, 3) };
-            let p = ui.painter();
-            let g = p.layout_no_wrap(txt.into(), th::semibold(15.0), th::TEXT);
-            let pill = Rect::from_center_size(rect.center_top() + vec2(0.0, 48.0), vec2(g.size().x + 64.0, 44.0));
-            p.rect(pill, 255.0, th::alpha(th::BG, 0.85), Stroke::new(1.0, col), egui::StrokeKind::Inside);
-            th::paint_phase(p, pos2(pill.left() + 26.0, pill.center().y), 6.5, ph, col);
-            p.galley(pos2(pill.left() + 44.0, pill.center().y - g.size().y / 2.0), g, th::TEXT);
-            ctx.request_repaint_after(Duration::from_secs(2).saturating_sub(t.elapsed()));
+        if let Some((n, t)) = st.notice.filter(|(_, t)| t.elapsed() < NOTICE_TIME) {
+            paint_notice(ui.painter(), rect, n, t.elapsed());
+            ctx.request_repaint();
         }
         if self.settings.show_stats {
             let mic = match (st.session.mic_active, st.session.mic_muted.load(Ordering::Relaxed)) {
-                (false, _) => String::new(),
-                (true, true) => " · micro coupé".into(),
-                (true, false) => format!(" · micro {} paquets", st.session.stats.mic_packets.load(Ordering::Relaxed)),
+                (false, _) => "",
+                (true, true) => " · micro coupé",
+                (true, false) => " · micro",
             };
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = (rect.width() - 56.0).max(200.0);
             let fmt = |font, color| egui::TextFormat { font_id: font, color, ..Default::default() };
-            job.append(&format!("{:.0} fps", st.fps_window.2), 0.0, fmt(th::mono_bold(13.0), th::ACCENT));
-            job.append(&format!(" affichées · {} · non affichées {}{mic}", short_stats(&st.session.stats), self.video.replaced()), 0.0, fmt(th::mono(13.0), th::TEXT));
+            let (bold, plain) = (fmt(th::mono_bold(13.0), th::ACCENT), fmt(th::mono(13.0), th::TEXT));
+            // Received / asked, then shown: tells whether the host or this screen limits the rate.
+            job.append(&format!("{:.0} ips", st.recv_window.1), 0.0, bold.clone());
+            job.append(&format!(" / {} · affichées {:.0}", self.settings.fps, st.fps_window.2), 0.0, plain.clone());
             if let Some(l) = st.session.stats.latency.last() {
                 let net = st.session.control.rtt_ms() as f64 / 2.0;
-                job.append(&format!("\nlatence {:.1} ms", l.host_ms + net + l.client_ms), 0.0, fmt(th::mono_bold(13.0), th::ACCENT));
-                job.append(&format!(" = hôte {:.1} + réseau {:.1} + client {:.1} (dont attente d'affichage {:.1})", l.host_ms, net, l.client_ms, l.wait_ms), 0.0, fmt(th::mono(13.0), th::TEXT));
+                job.append(&format!("\n{:.1} ms", l.host_ms + net + l.client_ms), 0.0, bold.clone());
+                job.append(&format!(" · hôte {:.1} · réseau {:.1} · client {:.1}", l.host_ms, net, l.client_ms), 0.0, plain.clone());
             }
+            job.append(&format!("\n{}{mic}", short_stats(&st.session.stats)), 0.0, plain);
             let p = ui.painter();
             let g = p.layout_job(job);
             let bg = Rect::from_min_size(rect.left_top() + vec2(12.0, 12.0), g.size() + vec2(28.0, 20.0));
-            p.rect(bg, 12.0, th::alpha(th::BG, 0.78), Stroke::new(1.0, th::white(0.12)), egui::StrokeKind::Inside);
+            p.rect(bg, 12.0, th::alpha(th::BG, 0.78), Stroke::new(1.0, th::ACCENT), egui::StrokeKind::Inside);
             p.galley(bg.min + vec2(14.0, 10.0), g, th::TEXT);
         }
         // Make sure the whole area receives pointer input.
@@ -2000,7 +2191,7 @@ impl GuiApp {
         // The host's cursor is drawn in the video: hide ours over it (and always
         // when captured). Set every frame, or egui would show it again.
         let over_video = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| video.contains(p));
-        if st.captured || (over_video && size[0] > 0) {
+        if !menu_open && (st.captured || (over_video && size[0] > 0)) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
 
@@ -2017,15 +2208,15 @@ impl GuiApp {
         let ctl = st.session.control.clone();
         st.session.input_focus.store(focused, Ordering::Relaxed);
         if let Some(g) = self.keygrab.as_mut() {
-            g.set(focused && self.settings.capture_shortcuts, Some(&ctl));
+            g.set(focused && self.settings.capture_shortcuts && !menu_open, Some(&ctl));
         }
         let mut exit = false;
-        if !focused && !st.pressed.is_empty() {
+        if (!focused || menu_open) && !st.pressed.is_empty() {
             release_all(st, &ctl);
         }
         // Relative mouse (what games need) whenever the stream window has the focus,
         // released when it loses it and taken again when it comes back.
-        let capture = st.want_capture && focused;
+        let capture = st.want_capture && focused && !menu_open;
         if capture != st.captured {
             st.captured = capture;
             self.fast_mouse.set(capture.then(|| ctl.clone()));
@@ -2044,26 +2235,31 @@ impl GuiApp {
                     st.captured = st.want_capture;
                     self.fast_mouse.set(st.captured.then(|| ctl.clone()));
                     ctx.send_viewport_cmd(cursor_grab(st.captured));
+                    st.notice = Some((Notice::Mouse { captured: st.want_capture }, Instant::now()));
                 }
                 'f' => {
                     st.fullscreen = !st.fullscreen;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(st.fullscreen));
                 }
                 's' => self.settings.show_stats = !self.settings.show_stats,
+                'e' => toggle_menu = true,
                 'm' if st.session.mic_active => {
                     let m = !st.session.mic_muted.load(Ordering::Relaxed);
                     st.session.mic_muted.store(m, Ordering::Relaxed);
-                    st.mic_toast = Some(Instant::now());
+                    st.notice = Some((Notice::Mic { muted: m }, Instant::now()));
                 }
                 // Not ours here (no microphone): the host gets the key.
                 _ => {
+                    if letter == 'm' {
+                        st.notice = Some((Notice::NoMic, Instant::now()));
+                    }
                     if st.pressed.insert(vk) {
                         ctl.input(&In::Key { down: true, vk, modifiers });
                     }
                 }
             }
         }
-        for ev in events {
+        for ev in events.into_iter().filter(|_| !menu_open) {
             match ev {
                 egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
                     // Forwarded to the host: the physical key (the host applies its own layout).
@@ -2124,27 +2320,193 @@ impl GuiApp {
         }
         if exit || ended.is_some() {
             self.end_stream(ctx, ended);
+            return;
         }
+        if toggle_menu {
+            self.toggle_display_menu(ctx);
+        }
+        self.display_menu_frame(ctx);
+    }
+
+    /// Open the display menu (asking the host for its displays), or close it.
+    fn toggle_display_menu(&mut self, ctx: &egui::Context) {
+        if self.display_menu.take().is_some() {
+            return;
+        }
+        let Some(st) = self.stream.as_ref() else { return };
+        let rx = self.display_request(ctx, None);
+        let s = &self.settings;
+        let choice = crate::display_menu::StreamChoice { match_screen: s.match_screen, fullscreen: st.fullscreen, ratio: s.ratio.clone(), width: s.width, height: s.height, fps: s.fps, yuv444: s.yuv444, hdr: s.hdr };
+        let here = crate::screens::this_screen(crate::screens::current(ctx), false).map(|(_, p)| p);
+        self.display_menu = Some(crate::display_menu::DisplayMenu::new(st.host.name.clone(), rx, choice, here));
+    }
+
+    /// Ask the host for its layout, or to apply one; the answer comes on the receiver.
+    fn display_request(&self, ctx: &egui::Context, apply: Option<(bool, bool, Vec<(u32, f64, f64)>)>) -> std::sync::mpsc::Receiver<crate::display_menu::Reply> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(st) = self.stream.as_ref() {
+            let c = client_for(&self.store, &st.host);
+            let ctx = ctx.clone();
+            self.rt().spawn(async move {
+                let r = match apply {
+                    Some((mirror, main, pos)) => c.apply_display_layout(mirror, main, &pos).await,
+                    None => c.display_layout().await,
+                };
+                let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+                ctx.request_repaint();
+            });
+        }
+        rx
+    }
+
+    fn display_menu_frame(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.display_menu.as_mut() else { return };
+        match menu.ui(ctx) {
+            crate::display_menu::Action::None => {}
+            crate::display_menu::Action::Close => self.display_menu = None,
+            crate::display_menu::Action::Reload => {
+                let rx = self.display_request(ctx, None);
+                if let Some(m) = self.display_menu.as_mut() {
+                    m.waiting(rx, false);
+                }
+            }
+            crate::display_menu::Action::Scale(pct) => {
+                if let Some(st) = self.stream.as_ref() {
+                    self.settings.host_scales.insert(st.host.key(), pct);
+                    self.settings.save(&self.store);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let c = client_for(&self.store, &st.host);
+                    let ctx = ctx.clone();
+                    self.rt().spawn(async move {
+                        let _ = tx.send(c.set_display_scale(pct).await.map_err(|e| format!("{e:#}")));
+                        ctx.request_repaint();
+                    });
+                    if let Some(m) = self.display_menu.as_mut() {
+                        m.waiting_scale(rx);
+                    }
+                }
+            }
+            crate::display_menu::Action::Apply { layout, saved, stream } => {
+                if let (Some(sv), Some(st)) = (saved, self.stream.as_ref()) {
+                    self.settings.display_layouts.insert(st.host.key(), sv);
+                }
+                if let Some(c) = &stream {
+                    let s = &mut self.settings;
+                    // The bitrate follows when it was the advised one.
+                    let follow = s.bitrate_kbps == s.suggested_bitrate();
+                    (s.match_screen, s.ratio, s.width, s.height, s.fps, s.yuv444, s.hdr) = (c.match_screen, c.ratio.clone(), c.width, c.height, c.fps, c.yuv444, c.hdr && !c.yuv444);
+                    if follow {
+                        s.bitrate_kbps = s.suggested_bitrate();
+                    }
+                }
+                self.settings.save(&self.store);
+                if stream.is_some() {
+                    // The screens are put back from the settings once it has started.
+                    self.restart_stream(ctx);
+                } else if let Some(l) = layout {
+                    let rx = self.display_request(ctx, Some(l));
+                    if let Some(m) = self.display_menu.as_mut() {
+                        m.waiting(rx, true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start the stream again (same host and app) with the current settings.
+    fn restart_stream(&mut self, ctx: &egui::Context) {
+        let Some(st) = self.stream.take() else { return };
+        self.display_menu = None;
+        self.fast_mouse.set(None);
+        self.fast_mouse.arm(false);
+        if let Some(g) = self.keygrab.as_mut() {
+            g.set(false, None);
+        }
+        for vk in st.pressed.iter() {
+            st.session.control.input(&In::Key { down: false, vk: *vk, modifiers: 0 });
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        tracing::info!("stream restarts at {}x{}@{}", self.settings.width, self.settings.height, self.settings.fps);
+        self.restart_fullscreen = Some(st.fullscreen);
+        self.launch_after(ctx, st.host, st.app_id, Some(st.session));
+    }
+
+    /// Put back the screens arranged last time with the menu for this host, once the
+    /// host has made its 2moon screen (a few seconds after the stream starts). With
+    /// nothing saved, the 2moon screen becomes a secondary screen beside the real ones.
+    fn restore_display_layout(&self, ctx: &egui::Context, h: &HostRef) {
+        let saved = self.settings.display_layouts.get(&h.key()).cloned();
+        let c = client_for(&self.store, h);
+        let ctx = ctx.clone();
+        self.rt().spawn(async move {
+            for attempt in 0..8 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Ok(now) = c.display_layout().await else { continue };
+                if !now.supported {
+                    return;
+                }
+                // No 2moon screen yet: wait for it (a host without one: apply anyway at the end).
+                if !now.screens.iter().any(|s| s.is_virtual) && attempt < 7 {
+                    continue;
+                }
+                let todo = match &saved {
+                    Some(saved) => saved.to_apply(&now),
+                    None => crate::display_menu::SavedLayout::secondary_default(&now),
+                };
+                if let Some((mirror, main, pos)) = todo {
+                    match c.apply_display_layout(mirror, main, &pos).await {
+                        Ok(_) if saved.is_some() => tracing::info!("display layout put back as saved"),
+                        Ok(_) => tracing::info!("2moon screen set as a secondary screen"),
+                        Err(e) => tracing::warn!("display layout not put back: {e:#}"),
+                    }
+                    ctx.request_repaint();
+                }
+                return;
+            }
+        });
     }
 }
 
 
+const NOTICE_TIME: Duration = Duration::from_secs(2);
+
+/// The notice of a stream shortcut: a card in the middle of the screen, fading out
+/// at the end of its 2 seconds.
+fn paint_notice(p: &egui::Painter, screen: Rect, n: Notice, age: Duration) {
+    let left = NOTICE_TIME.saturating_sub(age).as_secs_f32();
+    let a = (left / 0.3).min(age.as_secs_f32() / 0.12).clamp(0.0, 1.0);
+    let (title, key, sub, col, ph) = match n {
+        Notice::Mouse { captured: true } => ("Souris capturée", 'Z', "les mouvements vont à l'hôte", th::ACCENT, 3),
+        Notice::Mouse { captured: false } => ("Souris libérée", 'Z', "le pointeur peut quitter la fenêtre", th::TEXT2, 0),
+        Notice::Mic { muted: false } => ("Micro actif", 'M', "l'hôte reçoit votre micro", th::ACCENT, 3),
+        Notice::Mic { muted: true } => ("Micro coupé", 'M', "l'hôte ne reçoit plus votre micro", th::WARN, 0),
+        Notice::NoMic => ("Micro non envoyé", 'M', "à activer dans Réglages › Audio et micro", th::MUTED, 0),
+    };
+    let fade = |c: Color32| c.gamma_multiply(a);
+    let tg = p.layout_no_wrap(title.into(), th::display(26.0), fade(th::TEXT));
+    let sg = p.layout_no_wrap(format!("{}+{key} · {sub}", crate::window::SHORTCUT_LABEL), th::body(14.0), fade(th::MUTED));
+    let w = tg.size().x.max(sg.size().x) + 64.0;
+    let card = Rect::from_center_size(screen.center(), vec2(w.max(280.0), 22.0 + 40.0 + tg.size().y + 6.0 + sg.size().y + 22.0));
+    p.rect(card, 22.0, fade(th::alpha(th::BG, 0.88)), Stroke::new(1.0, fade(th::alpha(col, 0.6))), egui::StrokeKind::Inside);
+    let mut y = card.top() + 22.0;
+    th::paint_phase(p, pos2(card.center().x, y + 14.0), 14.0, ph, fade(col));
+    y += 40.0;
+    p.galley(pos2(card.center().x - tg.size().x / 2.0, y), tg.clone(), fade(th::TEXT));
+    y += tg.size().y + 6.0;
+    p.galley(pos2(card.center().x - sg.size().x / 2.0, y), sg, fade(th::MUTED));
+}
+
+/// Decoder, then losses only when there are some.
 fn short_stats(s: &Stats) -> String {
-    format!(
-        "{} · décodage {:.1} ms · décodées {} · rattrapées {} · jetées {} · perdues {} · FEC {} · IDR {} · RFI {}",
-        s.decoder.lock().unwrap(),
-        {
-            let n = s.frames_decoded.load(Ordering::Relaxed);
-            if n > 0 { s.decode_us_total.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0 } else { 0.0 }
-        },
-        s.frames_decoded.load(Ordering::Relaxed),
-        s.frames_skipped.load(Ordering::Relaxed),
-        s.frames_dropped.load(Ordering::Relaxed),
-        s.frames_lost.load(Ordering::Relaxed),
-        s.shards_recovered.load(Ordering::Relaxed),
-        s.idr_requests.load(Ordering::Relaxed),
-        s.rfi_requests.load(Ordering::Relaxed)
-    )
+    let mut out = s.decoder.lock().unwrap().to_string();
+    let n = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    for (label, v) in [("perdues", n(&s.frames_lost)), ("jetées", n(&s.frames_dropped))] {
+        if v > 0 {
+            out.push_str(&format!(" · {label} {v}"));
+        }
+    }
+    out
 }
 
 fn mod_bits(m: egui::Modifiers) -> u8 {
@@ -2260,6 +2622,12 @@ mod tests {
         s.hdr = true;
         assert_eq!(s.suggested_bitrate(), 25_000);
         (s.width, s.height, s.fps, s.hdr) = (3840, 2160, 60, false);
+        assert_eq!(s.suggested_bitrate(), 80_000);
+        s.codec = "hevc".into();
+        assert_eq!(s.suggested_bitrate(), 56_000);
+        s.codec = "av1".into();
+        assert_eq!(s.suggested_bitrate(), 48_000);
+        s.codec = "h264".into();
         assert_eq!(s.suggested_bitrate(), 80_000);
     }
 }

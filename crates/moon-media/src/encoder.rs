@@ -80,7 +80,7 @@ impl VideoEncoder {
                     return Ok(Self::Nvenc(e));
                 }
                 Err(e) if opts.hdr10 => {
-                    // Only direct NVENC does 10-bit: retry in 8-bit SDR rather than fail.
+                    // NVIDIA: only direct NVENC does 10-bit: retry in 8-bit SDR rather than fail.
                     warn!("10-bit HDR encoding unavailable ({e:#}); using 8-bit SDR");
                     return Self::open(choice, codec, width, height, fps, bitrate_kbps, &crate::ffenc::EncoderOptions { hdr10: false, ..opts.clone() });
                 }
@@ -92,8 +92,20 @@ impl VideoEncoder {
                 Err(e) => warn!("direct NVENC unavailable ({e:#}); trying FFmpeg"),
             }
         }
-        if opts.yuv444 || opts.hdr10 {
-            return Self::open(choice, codec, width, height, fps, bitrate_kbps, &crate::ffenc::EncoderOptions { yuv444: false, hdr10: false, ..opts.clone() });
+        if opts.yuv444 {
+            return Self::open(choice, codec, width, height, fps, bitrate_kbps, &crate::ffenc::EncoderOptions { yuv444: false, ..opts.clone() });
+        }
+        // HDR10 through FFmpeg: VAAPI (AMD / Intel) with HEVC Main10 or AV1 10-bit.
+        if opts.hdr10 {
+            let vaapi_10bit = codec != Codec::H264 && ff_name.as_deref().is_some_and(|n| n.contains("vaapi"));
+            if vaapi_10bit {
+                let name = ff_name.as_deref().unwrap();
+                match FfmpegEncoder::with_options(name, width, height, fps, bitrate_kbps, opts) {
+                    Ok(e) => return Ok(Self::Ffmpeg(e)),
+                    Err(e) => warn!("10-bit HDR encoding with {name} unavailable ({e:#}); using 8-bit SDR"),
+                }
+            }
+            return Self::open(choice, codec, width, height, fps, bitrate_kbps, &crate::ffenc::EncoderOptions { hdr10: false, ..opts.clone() });
         }
         if let Some(name) = ff_name {
             match FfmpegEncoder::with_options(&name, width, height, fps, bitrate_kbps, opts) {
@@ -150,17 +162,20 @@ impl VideoEncoder {
         match self {
             #[cfg(target_os = "linux")]
             Self::Nvenc(e) => e.hdr10,
+            Self::Ffmpeg(e) => e.hdr10,
             _ => false,
         }
     }
 
-    /// Encode a 10-bit picture (only when [`Self::hdr10`]).
-    pub fn encode_p010(&mut self, f: &crate::hdr::P010Frame, index: u32) -> Result<EncodedFrame<'_>> {
+    /// Encode a 10-bit picture (only when [`Self::hdr10`]); `pts90k`: presentation
+    /// time (90 kHz), `index`: frame index.
+    pub fn encode_p010(&mut self, f: &crate::hdr::P010Frame, pts90k: i64, index: u32) -> Result<EncodedFrame<'_>> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Nvenc(e) => e.encode_p010(f, index as u64),
+            Self::Ffmpeg(e) if e.hdr10 => e.encode_p010(f, pts90k),
             _ => {
-                let _ = (f, index);
+                let _ = (f, pts90k, index);
                 anyhow::bail!("this encoder does not take 10-bit pictures")
             }
         }

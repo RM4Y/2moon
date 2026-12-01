@@ -7,14 +7,22 @@ set -eu
 VERSION="${1:?usage: $0 <version> [output-dir]}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${2:-$ROOT/dist}"
+# LINUX_ARCH=aarch64: Linux packages for 64-bit ARM (containers in linux/arm64);
+# default x86_64. The Windows installer is x86_64 either way.
 if [ "$(uname -s)" = Darwin ]; then
-    # x86_64 Linux and Windows builds from a Mac: containers in x86_64.
-    export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
+    LINUX_ARCH="${LINUX_ARCH:-x86_64}"
     [ "${NATIVE:-0}" = 0 ] || { echo "NATIVE=1 builds Linux archives on Linux only" >&2; exit 1; }
-    ARCH="linux-x86_64"
 else
-    ARCH="linux-$(uname -m)"
+    LINUX_ARCH="${LINUX_ARCH:-$(uname -m)}"
 fi
+export LINUX_ARCH
+case "$LINUX_ARCH" in
+    aarch64) export DOCKER_DEFAULT_PLATFORM=linux/arm64; PKG_ARCH=arm64 ;;
+    *) export DOCKER_DEFAULT_PLATFORM=linux/amd64; PKG_ARCH=amd64 ;;
+esac
+ARCH="linux-$LINUX_ARCH"
+# Image and build folder: suffixed for ARM (x86_64 keeps its existing cache).
+SFX=""; [ "$LINUX_ARCH" = x86_64 ] || SFX="-$LINUX_ARCH"
 command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256 "$@"; }
 if [ "${NATIVE:-0}" = 1 ]; then
     cargo build --release --manifest-path "$ROOT/Cargo.toml"
@@ -22,18 +30,18 @@ if [ "${NATIVE:-0}" = 1 ]; then
 else
     # Rust image (+ libudev headers, no longer needed since controllers moved to
     # SDL, which loads libudev at run time; kept so the cached image is reused).
-    IMAGE=2moon-build:1.97-bookworm
+    IMAGE=2moon-build:1.97-bookworm$SFX
     docker image inspect "$IMAGE" >/dev/null 2>&1 || printf 'FROM rust:1.97-bookworm\nRUN apt-get update -qq && apt-get install -y -qq libudev-dev >/dev/null && rm -rf /var/lib/apt/lists/*\n' | docker build -q -t "$IMAGE" - >/dev/null
     docker run --rm -u "$(id -u):$(id -g)" -v "$ROOT":/src -w /src \
-        -e CARGO_HOME=/src/target/cargo-home -e CARGO_TARGET_DIR=/src/target/bookworm \
+        -e CARGO_HOME=/src/target/cargo-home -e CARGO_TARGET_DIR=/src/target/bookworm$SFX \
         "$IMAGE" cargo build --release --locked
-    BIN="$ROOT/target/bookworm/release"
+    BIN="$ROOT/target/bookworm$SFX/release"
 fi
 mkdir -p "$OUT"
 "$ROOT/scripts/build-ffmpeg.sh" >/dev/null
-FFMPEG_BUNDLE="$ROOT/target/ffmpeg-bundle/linux-x86_64"
+FFMPEG_BUNDLE="$ROOT/target/ffmpeg-bundle/$ARCH"
 "$ROOT/scripts/build-sdl.sh" >/dev/null
-SDL_BUNDLE="$ROOT/target/sdl-bundle/linux-x86_64"
+SDL_BUNDLE="$ROOT/target/sdl-bundle/$ARCH"
 
 package() { # name "binaries" [extra files...]
     local name="$1" bin="$2"; shift 2
@@ -81,7 +89,7 @@ rm -rf "$ROOT/target/linux-packages"
 mkdir -p "$LSTAGE"
 tar -xzf "$OUT/2moon-$VERSION-$ARCH.tar.gz" -C "$LSTAGE" --strip-components=1
 # nfpm does not expand variables in the file list: fill them in.
-sed -e "s|\${VERSION}|$NUM|g" -e "s|\${STAGE}|/src/target/linux-packages/stage|g" \
+sed -e "s|\${VERSION}|$NUM|g" -e "s|^arch: amd64|arch: $PKG_ARCH|" -e "s|\${STAGE}|/src/target/linux-packages/stage|g" \
     -e "s|src: \./|src: /src/installer/linux/|g" -e "s|: \./postinstall.sh|: /src/installer/linux/postinstall.sh|g" \
     "$ROOT/installer/linux/nfpm.yaml" >"$ROOT/target/linux-packages/nfpm.yaml"
 for p in deb rpm archlinux; do
@@ -96,20 +104,24 @@ done
 
 # Windows: one installer, the 2moon app (client and Host mode) and the host service.
 if [ "${WINDOWS:-1}" = 1 ]; then
+    export DOCKER_DEFAULT_PLATFORM=linux/amd64
     "$ROOT/scripts/build-windows-deps.sh" >/dev/null
     "$ROOT/scripts/build-windows.sh" >/dev/null
     "$ROOT/scripts/build-windows-installer.sh" "$VERSION" "$OUT" | tail -1
 fi
 
-# macOS (on a Mac): 2moon.app in a dmg, signed ad hoc (first launch: right-click › Open).
+# macOS (on a Mac): 2moon.app in a dmg (first launch: right-click › Open).
 if [ "$(uname -s)" = Darwin ] && [ "${MACOS:-1}" = 1 ]; then
     MARCH="$(uname -m)"
     # No local paths (home folder, user name) inside the released binaries.
     RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --manifest-path "$ROOT/Cargo.toml" -p moon-client -p moon-server
-    # The local host keeps its Screen Recording / Accessibility permissions only while
-    # signed with the same certificate (see docs/GUIDE.md, « Hôte macOS »).
-    if security find-identity -p codesigning 2>/dev/null | grep -q '"2moon local"'; then
-        codesign -f -s "2moon local" "$ROOT/target/release/moon-server" 2>/dev/null || true
+    # Signed with a fixed certificate when there is one (MACOS_SIGN, default « 2moon local »):
+    # macOS ties Screen Recording / Accessibility / Microphone to it, so the permissions
+    # survive updates. Ad hoc otherwise: they are tied to each build and lost on update.
+    SIGN="${MACOS_SIGN:-2moon local}"
+    if ! security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN\""; then
+        echo "warning: no \"$SIGN\" signing certificate: ad hoc signature, permissions reset on every update" >&2
+        SIGN=-
     fi
     "$ROOT/scripts/build-ffmpeg-macos.sh" >/dev/null
     "$ROOT/scripts/build-sdl-macos.sh" >/dev/null
@@ -126,6 +138,9 @@ if [ "$(uname -s)" = Darwin ] && [ "${MACOS:-1}" = 1 ]; then
     cp "$ROOT/target/sdl-bundle/macos-$MARCH/lib/libSDL3.0.dylib" "$app/Contents/MacOS/lib/"
     cp "$ROOT/target/sdl-bundle/macos-$MARCH/LICENSES/"* "$app/Contents/Resources/LICENSES/"
     cp "$ROOT/README.md" "$ROOT/LICENSE" "$app/Contents/Resources/"
+    # Virtual microphone of the host (installed from the app, see installer/macos/microphone).
+    cp -a "$("$ROOT/scripts/build-mic-driver-macos.sh" | tail -1)" "$app/Contents/Resources/"
+    cp "$ROOT/installer/macos/microphone/LICENSE-BlackHole" "$app/Contents/Resources/LICENSES/"
     # Icon: the two moons, every size macOS asks for.
     iconset="$work/2moon.iconset"
     mkdir -p "$iconset"
@@ -157,9 +172,9 @@ if [ "$(uname -s)" = Darwin ] && [ "${MACOS:-1}" = 1 ]; then
 PLIST
     # Nested code first (libraries, host), then the app.
     for f in "$app"/Contents/MacOS/lib/*.dylib "$app/Contents/MacOS/moon-server"; do
-        [ -L "$f" ] || codesign -f -s - "$f"
+        [ -L "$f" ] || codesign -f -s "$SIGN" "$f"
     done
-    codesign -f -s - "$app"
+    codesign -f -s "$SIGN" "$app"
     codesign --verify --deep --strict "$app"
     ln -s /Applications "$work/dmg/Applications"
     hdiutil create -quiet -volname 2moon -srcfolder "$work/dmg" -fs HFS+ -format UDZO "$OUT/$name.dmg"

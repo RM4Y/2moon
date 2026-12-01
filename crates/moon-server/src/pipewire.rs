@@ -54,6 +54,15 @@ const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const PW_ID_ANY: u32 = 0xffff_ffff;
 
+/// Size and rate offered first when the producer lets the consumer choose
+/// (virtual monitors: Mutter sizes them from the negotiated format).
+static PREFERRED: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+
+/// Ask for `w`×`h` at `fps` in the next formats offered (`None`: 1920×1080, any rate).
+pub fn set_preferred(mode: Option<(u32, u32, u32)>) {
+    *PREFERRED.lock().unwrap() = mode;
+}
+
 // ---- SPA pod builder / parser ---------------------------------------------
 
 /// Builds SPA pods (8-byte aligned, native endian).
@@ -146,8 +155,10 @@ impl Pod {
             p.prop_flags(SPA_FORMAT_VIDEO_MODIFIER, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
             p.choice_long(modifiers);
         }
+        let preferred = *PREFERRED.lock().unwrap();
+        let (w, h) = preferred.map(|(w, h, _)| (w, h)).unwrap_or((1920, 1080));
         p.prop(SPA_FORMAT_VIDEO_SIZE);
-        p.choice(SPA_CHOICE_RANGE, 8, SPA_TYPE_RECTANGLE, &[1920, 1080, 1, 1, 8192, 8192]);
+        p.choice(SPA_CHOICE_RANGE, 8, SPA_TYPE_RECTANGLE, &[w, h, 1, 1, 8192, 8192]);
         p.prop(SPA_FORMAT_VIDEO_FRAMERATE);
         p.fraction(0, 1);
         // Prefer every picture the compositor renders: KWin's own rate limiter is
@@ -155,7 +166,9 @@ impl Pod {
         // for a 60 fps cap; the encoder loop paces to the client's rate instead.
         let _ = fps;
         p.prop(SPA_FORMAT_VIDEO_MAX_FRAMERATE);
-        p.choice(SPA_CHOICE_RANGE, 8, SPA_TYPE_FRACTION, &[1000, 1, 0, 1, 1000, 1]);
+        // A virtual monitor takes this as its refresh rate: the client's.
+        let top = preferred.map(|(_, _, hz)| hz).unwrap_or(1000);
+        p.choice(SPA_CHOICE_RANGE, 8, SPA_TYPE_FRACTION, &[top, 1, 0, 1, 1000, 1]);
         p.header_at(s);
         p
     }

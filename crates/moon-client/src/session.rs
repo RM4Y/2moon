@@ -179,6 +179,23 @@ pub struct SessionOptions {
     /// Zero-copy: let GPU-decoded pictures stay on the GPU while this is true
     /// (the sink must handle [`Decoded::Vaapi`] and clear it if it cannot).
     pub zero_copy: Option<Arc<AtomicBool>>,
+    /// 2moon hosts: the host's own screen shows the stream's picture, at its size
+    /// (else it keeps its resolution and the stream gets a display of its own).
+    pub mirror_host_screen: bool,
+    /// Scale of this screen in percent, for 2moon hosts (0: let the host decide).
+    pub scale_percent: u32,
+    /// The bitrate is the one advised for H.264: adjust it to the codec picked
+    /// (codec "auto", only known once the host has answered).
+    pub bitrate_follows_codec: bool,
+}
+
+/// Bitrate needed for the same picture quality, relative to H.264.
+pub fn codec_bitrate_factor(c: Codec) -> f64 {
+    match c {
+        Codec::H264 => 1.0,
+        Codec::Hevc => 0.7,
+        Codec::Av1 => 0.6,
+    }
 }
 
 /// Receives every decoded picture on the decode thread, with its frame index.
@@ -202,6 +219,9 @@ pub struct Session {
     pub input_focus: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Windows: 1 ms timer resolution while the stream runs (above 60 fps, waits
+    /// of 15.6 ms would show frames late).
+    _timer: moon_media::timer::FineTimer,
 }
 
 impl Session {
@@ -231,6 +251,11 @@ impl Session {
         };
         let mut opts = opts;
         opts.stream.video_format = codec as u32;
+        if opts.bitrate_follows_codec {
+            let kbps = ((opts.stream.bitrate_kbps as f64 * codec_bitrate_factor(codec)) / 1000.0).round().max(1.0) as u32 * 1000;
+            info!("bitrate {} kbit/s for {codec:?} (advised {} kbit/s for H.264)", kbps, opts.stream.bitrate_kbps);
+            opts.stream.bitrate_kbps = kbps;
+        }
         // 4:4:4: extension bits of ServerCodecModeSupport.
         let host_444 = match codec {
             Codec::H264 => info.codec_support & 0x40000 != 0,
@@ -253,7 +278,7 @@ impl Session {
         }
         info!("video codec: {codec:?}{}", if opts.stream.hdr { " 10-bit HDR" } else if opts.stream.yuv444 { " 4:4:4" } else { "" });
         let s = &opts.stream;
-        let lp = LaunchParams { app_id, width: s.width, height: s.height, fps: s.fps, rikey, rikeyid, audio_channels: s.audio_channels };
+        let lp = LaunchParams { app_id, width: s.width, height: s.height, fps: s.fps, rikey, rikeyid, audio_channels: s.audio_channels, mirror_host_screen: opts.mirror_host_screen, scale_percent: opts.scale_percent };
         let resume = info.current_game != 0 && info.current_game == app_id;
         if info.current_game != 0 && !resume {
             info!("another app is running on the host, quitting it first");
@@ -369,7 +394,7 @@ impl Session {
             }
         }
 
-        Ok(Session { control: ctrl.sender, control_events: ctrl.events, stats, negotiated: neg, width: s.width, height: s.height, codec, mic_active, mic_muted, input_focus, stop, threads })
+        Ok(Session { control: ctrl.sender, control_events: ctrl.events, stats, negotiated: neg, width: s.width, height: s.height, codec, mic_active, mic_muted, input_focus, stop, threads, _timer: moon_media::timer::FineTimer::new() })
     }
 
     pub fn stop(mut self) {
@@ -555,25 +580,104 @@ const CATCH_UP_BACKLOG: usize = 3;
 /// While catching up, still show a picture at least this often.
 const CATCH_UP_SHOW_EVERY: Duration = Duration::from_millis(50);
 
+/// A decode call stuck this long (seen with VAAPI on Intel: the driver hangs
+/// without an error) is given up: the session switches to a new decoder.
+const DECODE_STALL: Duration = Duration::from_millis(1500);
+/// Same for opening a decoder (a hung GPU may also block the next open).
+const OPEN_STALL: Duration = Duration::from_secs(5);
+
+/// Shared between the decode supervisor and its current worker.
+struct DecodeShared {
+    frames: Mutex<mpsc::Receiver<moon_proto::video::Frame>>,
+    sink: Mutex<FrameSink>,
+    /// Bumped when a worker is abandoned: an old worker that wakes up stops at once.
+    generation: AtomicU64,
+}
+
+/// Runs the decoder on a worker thread and watches it: a call that never returns
+/// would freeze the picture for good (the receive queue fills up, so no loss is
+/// ever seen and no keyframe asked for). The stuck worker is left behind and a new
+/// decoder takes over: the same kind once, then the CPU.
 #[allow(clippy::too_many_arguments)]
-fn video_decode(frames: mpsc::Receiver<moon_proto::video::Frame>, mut sink: FrameSink, stats: Arc<Stats>, ctl: ControlSender, stop: Arc<AtomicBool>, codec: Codec, hw: bool, zero_copy: Option<Arc<AtomicBool>>, yuv444: bool) -> Result<()> {
+fn video_decode(frames: mpsc::Receiver<moon_proto::video::Frame>, sink: FrameSink, stats: Arc<Stats>, ctl: ControlSender, stop: Arc<AtomicBool>, codec: Codec, mut hw: bool, zero_copy: Option<Arc<AtomicBool>>, yuv444: bool) -> Result<()> {
+    let shared = Arc::new(DecodeShared { frames: Mutex::new(frames), sink: Mutex::new(sink), generation: AtomicU64::new(0) });
+    let mut stalls = 0u32;
+    loop {
+        let generation = shared.generation.load(Ordering::Relaxed);
+        let deadline = Arc::new(Mutex::new(None::<Instant>));
+        let worker = {
+            let (shared, stats, ctl, stop, zero_copy, deadline) = (shared.clone(), stats.clone(), ctl.clone(), stop.clone(), zero_copy.clone(), deadline.clone());
+            std::thread::Builder::new()
+                .name(format!("video-dec-{generation}"))
+                .spawn(move || decode_worker(&shared, generation, &deadline, &stats, &ctl, &stop, codec, hw, zero_copy, yuv444))?
+        };
+        loop {
+            if worker.is_finished() {
+                return worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("video decoder panicked")));
+            }
+            if let Some(d) = *deadline.lock().unwrap() {
+                if Instant::now() > d {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        shared.generation.fetch_add(1, Ordering::Relaxed);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        stalls += 1;
+        let name = stats.decoder.lock().unwrap().clone();
+        if hw && stalls >= 2 {
+            hw = false;
+            warn!("video decoder {name} stuck again: decoding on the CPU for the rest of the session");
+        } else {
+            warn!("video decoder {name} stuck (no answer within {DECODE_STALL:?}): opening a new one");
+        }
+        // `worker` is detached: if its call ever returns, it sees the new generation and stops.
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_worker(shared: &DecodeShared, generation: u64, deadline: &Mutex<Option<Instant>>, stats: &Stats, ctl: &ControlSender, stop: &AtomicBool, codec: Codec, hw: bool, zero_copy: Option<Arc<AtomicBool>>, yuv444: bool) -> Result<()> {
+    let current = || shared.generation.load(Ordering::Relaxed) == generation;
+    let watch = |limit: Option<Duration>| *deadline.lock().unwrap() = limit.map(|l| Instant::now() + l);
+    watch(Some(OPEN_STALL));
     let mut dec = VideoDecoder::open(codec, hw, zero_copy, yuv444)?;
+    watch(None);
+    if !current() {
+        return Ok(());
+    }
     let mut decoder_name = dec.name();
     *stats.decoder.lock().unwrap() = decoder_name.to_string();
-    let mut need_idr = false;
+    // A replacement decoder starts on a keyframe.
+    let mut need_idr = generation > 0;
     let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+    if need_idr {
+        ctl.request_idr();
+        stats.idr_requests.fetch_add(1, Ordering::Relaxed);
+        last_idr_req = Instant::now();
+    }
+    // Test hook: the first decoder hangs this many ms on its 120th picture (driver hang).
+    let test_hang_ms: u64 = std::env::var("MOON_TEST_DECODE_HANG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut backlog = std::collections::VecDeque::new();
     let mut last_shown = Instant::now();
     loop {
-        // Gather everything that is already waiting.
-        if backlog.is_empty() {
-            match frames.recv() {
-                Ok(f) => backlog.push_back(f),
-                Err(_) => break,
-            }
+        if !current() {
+            return Ok(());
         }
-        while let Ok(f) = frames.try_recv() {
-            backlog.push_back(f);
+        // Gather everything that is already waiting.
+        {
+            let frames = shared.frames.lock().unwrap();
+            if backlog.is_empty() {
+                match frames.recv() {
+                    Ok(f) => backlog.push_back(f),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(f) = frames.try_recv() {
+                backlog.push_back(f);
+            }
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -604,20 +708,35 @@ fn video_decode(frames: mpsc::Receiver<moon_proto::video::Frame>, mut sink: Fram
         }
         need_idr = false;
         let t = Instant::now();
-        match dec.decode(&f.data) {
+        watch(Some(DECODE_STALL));
+        if test_hang_ms > 0 && generation == 0 && stats.frames_decoded.load(Ordering::Relaxed) == 120 {
+            warn!("MOON_TEST_DECODE_HANG_MS: decoder hanging {test_hang_ms} ms");
+            std::thread::sleep(Duration::from_millis(test_hang_ms));
+        }
+        let result = dec.decode(&f.data);
+        watch(None);
+        // Given up while this call hung: the picture belongs to an abandoned decoder.
+        if !current() {
+            return Ok(());
+        }
+        match result {
             Ok(Some(pic)) => {
                 stats.decode_us_total.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 stats.frames_decoded.fetch_add(1, Ordering::Relaxed);
                 // Catching up after a burst: newer frames are already waiting, so this
                 // picture would be replaced right away. Skip showing it (not decoding it:
                 // the next frames reference it), unless nothing was shown for a while.
-                while let Ok(f) = frames.try_recv() {
-                    backlog.push_back(f);
+                {
+                    let frames = shared.frames.lock().unwrap();
+                    while let Ok(f) = frames.try_recv() {
+                        backlog.push_back(f);
+                    }
                 }
                 // Two frames arriving together (Wi-Fi bursts) are both shown, paced by
                 // the display; only a real backlog skips pictures.
                 if backlog.len() < CATCH_UP_BACKLOG || last_shown.elapsed() >= CATCH_UP_SHOW_EVERY {
-                    sink(pic, f.index);
+                    let mut sink = shared.sink.lock().unwrap();
+                    (*sink)(pic, f.index);
                     last_shown = Instant::now();
                 } else {
                     stats.frames_skipped.fetch_add(1, Ordering::Relaxed);

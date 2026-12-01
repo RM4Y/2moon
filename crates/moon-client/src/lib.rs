@@ -1,4 +1,5 @@
 pub mod control;
+pub mod display_menu;
 pub mod gamepad;
 pub mod sdl;
 pub mod gui;
@@ -7,6 +8,7 @@ pub mod http;
 pub mod keygrab;
 pub mod probe;
 pub mod rtsp;
+pub mod screens;
 pub mod session;
 pub mod store;
 pub mod theme;

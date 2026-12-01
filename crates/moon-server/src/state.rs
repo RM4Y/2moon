@@ -42,6 +42,9 @@ pub struct LaunchSession {
     pub client_ip: std::net::IpAddr,
     pub ss_ping_payload: [u8; 16],
     pub control_connect_data: u32,
+    /// 2moon clients: the host's screen mirrors the stream's display (macOS virtual
+    /// display); otherwise it keeps its resolution.
+    pub mirror_host_screen: bool,
 }
 
 pub struct Config {
@@ -155,7 +158,6 @@ pub struct Host {
     params: Mutex<StreamParams>,
     stream: Mutex<Option<StreamHandle>>,
     mic_socket: Option<Arc<std::net::UdpSocket>>,
-    #[cfg(target_os = "linux")]
     mic: Mutex<Option<crate::mic::MicReceiver>>,
     sockets: Arc<StreamSockets>,
     pub input_events: AtomicU64,
@@ -178,8 +180,7 @@ pub struct Host {
 impl Host {
     pub fn load(cfg: Config) -> Result<Arc<Self>> {
         let (cfg_video_port, cfg_audio_port) = (cfg.video_port, cfg.audio_port);
-        // The client microphone needs a virtual microphone (PipeWire, Linux only).
-        #[cfg(target_os = "linux")]
+        // The client microphone: played into a virtual microphone (see `mic`).
         let mic_socket = match cfg.mic_port.map(crate::mic::bind).transpose() {
             Ok(s) => s.map(Arc::new),
             Err(e) => {
@@ -187,8 +188,6 @@ impl Host {
                 None
             }
         };
-        #[cfg(not(target_os = "linux"))]
-        let mic_socket = None;
         let identity = Identity::load_or_generate(&cfg.state_dir, "host", "2moon GameStream Host")?;
         let path = cfg.state_dir.join("state.json");
         let mut persisted: Persisted = match std::fs::read_to_string(&path) {
@@ -216,7 +215,6 @@ impl Host {
             params: Mutex::new(StreamParams::default()),
             stream: Mutex::new(None),
             mic_socket,
-            #[cfg(target_os = "linux")]
             mic: Mutex::new(None),
             sockets: Arc::new(StreamSockets::bind(cfg_video_port, cfg_audio_port)?),
             input_events: AtomicU64::new(0),
@@ -347,18 +345,39 @@ impl Host {
         let session = self.current_session().ok_or_else(|| anyhow::anyhow!("no session"))?;
         self.stop_stream();
         // Native resolution: the display takes the client's mode before the capture starts.
-        if self.native_resolution_available() && self.settings.get().native_resolution {
+        // Linux: KDE and GNOME make a virtual monitor of the client's size when the
+        // capture starts (the mode changes only if they cannot).
+        let native = self.native_resolution_available() && self.settings.get().native_resolution;
+        #[cfg(target_os = "linux")]
+        let virtual_kind = match self.cfg.video_source {
+            _ if !native => None,
+            VideoSourceKind::Kwin => Some(crate::portal::VirtualKind::Kde),
+            VideoSourceKind::Portal if gnome_wayland() => Some(crate::portal::VirtualKind::Gnome),
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let virtual_kind: Option<()> = None;
+        if native && virtual_kind.is_none() {
             let p = self.stream_params();
-            tokio::task::block_in_place(|| crate::display::apply(&self.cfg.kwin_output, p.width, p.height, p.fps));
+            let mirror = session.mirror_host_screen;
+            tokio::task::block_in_place(|| crate::display::apply(&self.cfg.kwin_output, p.width, p.height, p.fps, mirror));
         }
+        #[cfg(target_os = "linux")]
+        let with_virtual = |src: crate::portal::PipeWireSource| match virtual_kind {
+            Some(kind) => {
+                let p = self.stream_params();
+                src.with_virtual(crate::portal::VirtualRequest { kind, w: p.width, h: p.height, mirror: session.mirror_host_screen, output: self.cfg.kwin_output.clone() })
+            }
+            None => src,
+        };
         let video: Box<dyn VideoSource> = match self.cfg.video_source {
             VideoSourceKind::Test => Box::new(TestPattern::new()),
             #[cfg(target_os = "linux")]
-            VideoSourceKind::Kwin => Box::new(crate::portal::PipeWireSource::kwin(self.cfg.kwin_output.clone())),
+            VideoSourceKind::Kwin => Box::new(with_virtual(crate::portal::PipeWireSource::kwin(self.cfg.kwin_output.clone()))),
             #[cfg(target_os = "linux")]
             VideoSourceKind::Portal | VideoSourceKind::Pipewire => {
                 let cap = self.portal.get().ok_or_else(|| anyhow::anyhow!("screen capture is not initialised"))?;
-                Box::new(crate::portal::PipeWireSource::new(cap.clone()))
+                Box::new(with_virtual(crate::portal::PipeWireSource::new(cap.clone())))
             }
             #[cfg(windows)]
             VideoSourceKind::Dxgi => Box::new(crate::win::capture::DxgiSource::new(self.cfg.kwin_output.clone())),
@@ -412,7 +431,6 @@ impl Host {
             live: self.live.clone(),
         })?;
         *self.stream.lock().unwrap() = Some(h);
-        #[cfg(target_os = "linux")]
         if let Some(sock) = &self.mic_socket {
             match crate::mic::MicReceiver::start(sock.clone(), session.client_ip, session.rikey, session.rikeyid) {
                 Ok(m) => *self.mic.lock().unwrap() = Some(m),
@@ -438,14 +456,19 @@ impl Host {
             }
     }
 
+    /// The client microphone is not turned off (--no-mic) and its port is open.
+    pub fn mic_enabled(&self) -> bool {
+        self.mic_socket.is_some()
+    }
+
     /// Whether the client microphone extension is offered (its port).
     pub fn mic_port(&self) -> Option<u16> {
-        self.mic_socket.as_ref().and(self.cfg.mic_port)
+        // macOS and Windows need a virtual audio cable, which may be installed later.
+        self.mic_socket.as_ref().and(self.cfg.mic_port).filter(|_| crate::mic::available())
     }
 
     pub fn stop_stream(&self) {
         // Removes the virtual microphone and restores the default input.
-        #[cfg(target_os = "linux")]
         drop(self.mic.lock().unwrap().take());
         let h = self.stream.lock().unwrap().take();
         if let Some(h) = h {
@@ -505,4 +528,12 @@ pub async fn listen_any(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
         tokio::net::TcpListener::from_std(sock.into())
     };
     bind().map_err(|e| anyhow::anyhow!("cannot use TCP port {port} ({e}); is another streaming host running?"))
+}
+
+/// GNOME on Wayland (Mutter can make virtual monitors).
+#[cfg(target_os = "linux")]
+fn gnome_wayland() -> bool {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let desktop = env("XDG_CURRENT_DESKTOP").to_uppercase();
+    (desktop.contains("GNOME") || desktop.contains("UBUNTU")) && (!env("WAYLAND_DISPLAY").is_empty() || env("XDG_SESSION_TYPE") == "wayland")
 }
