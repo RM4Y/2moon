@@ -41,6 +41,12 @@ enum Cmd {
     },
     /// Quit the running application on the host.
     Quit { host: String },
+    /// Look for a new version of 2moon (signed); macOS: download it, and with
+    /// --install, install it and restart 2moon.
+    Update {
+        #[arg(long)]
+        install: bool,
+    },
     /// Debug: launch, negotiate RTSP and dump raw UDP packets for a few seconds.
     Probe {
         host: String,
@@ -201,6 +207,23 @@ async fn main() -> Result<()> {
         Cmd::Probe { host, out, seconds } => {
             let c = client_for(&store, &host);
             moon_client::probe::run(&c, &out, seconds).await?;
+        }
+        Cmd::Update { install } => {
+            use moon_client::updater::{State, Updater, CURRENT};
+            let u = Updater::default();
+            match u.run_check().await {
+                State::UpToDate => println!("2moon {CURRENT} est à jour"),
+                State::Available(m) => println!("2moon {} est disponible : {}", m.version, moon_client::updater::page(&m)),
+                State::Ready(m, path) => {
+                    println!("2moon {} téléchargée et vérifiée ({})", m.version, path.display());
+                    if install {
+                        u.install()?;
+                        println!("installation : 2moon redémarre");
+                    }
+                }
+                State::Failed(e) => anyhow::bail!("mise à jour : {e}"),
+                s => println!("{s:?}"),
+            }
         }
         Cmd::Discover { seconds } => {
             let mdns = mdns_sd::ServiceDaemon::new()?;

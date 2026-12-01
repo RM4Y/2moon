@@ -181,3 +181,11 @@ PLIST
     (cd "$OUT" && sha256sum "$name.dmg" >"$name.dmg.sha256")
     echo "$OUT/$name.dmg"
 fi
+
+# Signed update manifest (latest.json + .sig) for the app's automatic updates.
+KEY="${MOON_UPDATE_KEY:-$HOME/.config/2moon-release/update-ed25519.key}"
+if [ -f "$KEY" ]; then
+    "$ROOT/scripts/sign-update.sh" "$VERSION" "$OUT"
+else
+    echo "warning: no update signing key ($KEY): latest.json not made, installed apps will not see this version" >&2
+fi

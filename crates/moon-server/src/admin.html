@@ -371,6 +371,9 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
     <section class="panel" id="settings" aria-labelledby="t-settings">
       <h2 id="t-settings"><svg width="18" height="18" style="color:var(--accent)"><use href="#ph3"/></svg>Paramètres</h2>
       <div class="row">
+        <span><span class="label">Version</span><span class="desc" id="set-version" data-noi18n></span></span>
+      </div>
+      <div class="row">
         <span><span class="label">Langue</span></span>
         <div class="seg" role="radiogroup" aria-label="Langue" id="set-lang">
           <button type="button" role="radio" data-v="fr" data-noi18n>Français</button>
@@ -674,6 +677,7 @@ async function refresh() {
 
   const codecs = el("span");
   for (const [k, on] of Object.entries(st.codecs)) codecs.append(el("span", "badge" + (on ? "" : " off"), k.toUpperCase()));
+  $("set-version").textContent = "2moon " + st.version;
   setInfo([
     ["Version", st.version], ["En service depuis", fmtUptime(st.uptime_s)],
     ["Capture", t("{v} · audio {a}", { v: st.video_source, a: st.audio_source })],

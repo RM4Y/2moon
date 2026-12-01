@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "moon-client"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2959,13 +2959,14 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "winit",
 ]
 
 [[package]]
 name = "moon-media"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "cc",
@@ -2980,17 +2981,20 @@ dependencies = [
 
 [[package]]
 name = "moon-proto"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aes",
  "aes-gcm",
  "bytes",
  "cbc",
  "der 0.7.10",
+ "ed25519-dalek",
  "hex",
  "rand 0.8.8",
  "roxmltree",
  "rsa",
+ "serde",
+ "serde_json",
  "sha1",
  "sha2 0.10.9",
  "spki 0.7.3",
@@ -3000,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "moon-server"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3055,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "moon-tunnel"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",

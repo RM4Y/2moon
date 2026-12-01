@@ -1038,6 +1038,16 @@ impl GuiApp {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             section_head(ui, 0, "Paramètres");
+            // Versions: the host service and this app (they can differ during an update).
+            row(ui, false, |ui| {
+                let host_version = self.host.data.lock().unwrap().status.as_ref().map(|st| s(st, "version").to_string()).unwrap_or_default();
+                let desc = if host_version.is_empty() || host_version == crate::updater::CURRENT {
+                    format!("2moon {}", crate::updater::CURRENT)
+                } else {
+                    format!("Hôte {host_version} · application {}", crate::updater::CURRENT)
+                };
+                label_desc(ui, "Version", Some(&desc));
+            });
             // Keyboard layout for typed text.
             row(ui, false, |ui| {
                 let current = s(&set, "keyboard").to_string();
@@ -1350,7 +1360,7 @@ fn local_ip() -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
-fn open_url(url: &str) {
+pub(super) fn open_url(url: &str) {
     let r = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
     } else if cfg!(windows) {

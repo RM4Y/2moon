@@ -216,6 +216,15 @@ lisible (hôte Windows en service SYSTEM), l'application demande l'identifiant e
 passe du panneau web. `MOON_SERVER_STATE_DIR` désigne un autre dossier d'état (hôte lancé
 avec `--state-dir`). Les vignettes des applications se changent depuis le panneau web.
 
+## Mises à jour
+
+2moon cherche une nouvelle version sur les releases GitHub au démarrage, puis toutes les 6 heures (Réglages › Session › Mises à jour automatiques ; « Rechercher » pour le faire tout de suite). En ligne de commande : `moon-client update` (et `--install` sur macOS).
+
+- Chaque release contient `latest.json` (version, fichiers, tailles, SHA-256) et `latest.json.sig`, une signature Ed25519. La clé privée ne quitte pas l'ordinateur qui publie ; l'application ne connaît que la clé publique (`moon_proto::update::RELEASE_PUBLIC_KEY`). Sans signature valide, rien n'est téléchargé ; un fichier dont la taille ou l'empreinte diffère est jeté ; seule une version plus récente est proposée.
+- macOS : le dmg est téléchargé et vérifié, puis l'application qu'il contient doit être signée par le même certificat que celle installée. « Installer et redémarrer » la met en place (le service de l'hôte est arrêté puis relancé s'il tourne depuis cette application) ; en cas d'échec, l'ancienne revient.
+- Windows et Linux : la nouvelle version est signalée, avec un lien vers sa page (l'installateur Windows demande un administrateur ; les paquets Linux appartiennent au gestionnaire de paquets).
+- Publier : `scripts/package-release.sh` signe `latest.json` avec `~/.config/2moon-release/update-ed25519.key` (ou `MOON_UPDATE_KEY`). Après avoir ajouté des fichiers à une release : `scripts/sign-update.sh vX.Y.Z`, puis envoyer à nouveau `latest.json` et `latest.json.sig`. **Garder une copie de la clé en lieu sûr** : sans elle, les copies installées ne peuvent plus être mises à jour.
+
 ## Hôte macOS
 
 ```sh

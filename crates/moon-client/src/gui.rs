@@ -73,11 +73,13 @@ pub struct Settings {
     /// Scale picked in the display menu for a host's 2moon screen (percent), by host
     /// (`HostRef::key`): sent at launch instead of this screen's.
     pub host_scales: std::collections::BTreeMap<String, u32>,
+    /// Check GitHub for new versions (signed; installed on request).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { match_screen: true, ratio: "native".into(), width: 1920, height: 1080, fps: 60, scale: 0, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false, display_layouts: Default::default(), host_scales: Default::default() }
+        Self { match_screen: true, ratio: "native".into(), width: 1920, height: 1080, fps: 60, scale: 0, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false, display_layouts: Default::default(), host_scales: Default::default(), auto_update: true }
     }
 }
 
@@ -202,6 +204,7 @@ pub struct GuiApp {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     toast: Option<(String, Instant)>,
+    updater: crate::updater::Updater,
     manual: String,
     stream: Option<Stream>,
     /// Mouse sent straight from the event loop while captured (see `FastMouse`).
@@ -573,6 +576,7 @@ impl GuiApp {
             tx,
             rx,
             toast: None,
+            updater: Default::default(),
             manual: String::new(),
             stream: None,
             fast_mouse,
@@ -1038,6 +1042,8 @@ impl eframe::App for GuiApp {
                 .collect();
             *self.targets.lock().unwrap() = list;
             self.learn_remote_ids();
+            let rt = self.rt.as_ref().expect("tokio runtime");
+            self.updater.tick(rt, self.settings.auto_update);
         }
 
         if matches!(self.screen, Screen::Streaming) {
@@ -1281,6 +1287,61 @@ fn scale_row(ui: &mut egui::Ui, s: &mut Settings) {
     }
 }
 
+enum UpdateAction {
+    Install,
+    Open(String),
+}
+
+/// On the home screen: a new version, ready to install (macOS) or to download.
+fn update_card(ui: &mut egui::Ui, state: &crate::updater::State) -> Option<UpdateAction> {
+    use crate::updater::State;
+    let (title, desc, button, action) = match state {
+        State::Ready(m, _) => (format!("2moon {} est prête", m.version), "Téléchargée et vérifiée. 2moon redémarre pour l'installer.", "Installer et redémarrer", UpdateAction::Install),
+        State::Available(m) => (format!("2moon {} est disponible", m.version), "Signature vérifiée.", "Voir la version", UpdateAction::Open(crate::updater::page(m))),
+        _ => return None,
+    };
+    let mut clicked = false;
+    th::card(th::ACCENT).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                th::text(ui, &title, th::semibold(16.0), th::TEXT);
+                th::text(ui, desc, th::body(13.0), th::MUTED);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clicked = th::button(ui, th::Btn::Light, None, button, None, true).clicked();
+            });
+        });
+    });
+    ui.add_space(16.0);
+    clicked.then_some(action)
+}
+
+/// The app's version and where updates stand; true when « Rechercher » is clicked.
+fn version_row(ui: &mut egui::Ui, state: &crate::updater::State) -> bool {
+    use crate::updater::{State, CURRENT};
+    let status = match state {
+        State::Idle => String::new(),
+        State::Checking => " · recherche…".into(),
+        State::UpToDate => " · à jour".into(),
+        State::Available(m) => format!(" · {} disponible", m.version),
+        State::Downloading(m) => format!(" · téléchargement de {}…", m.version),
+        State::Ready(m, _) => format!(" · {} prête (voir l'accueil)", m.version),
+        State::Installing => " · installation…".into(),
+        State::Failed(e) => format!(" · échec : {}", e.chars().take(80).collect::<String>()),
+    };
+    let desc = format!("2moon {CURRENT}{status}");
+    let mut clicked = false;
+    row(ui, true, |ui| {
+        split_row(ui, vec2(150.0, 44.0), "Version", Some(&desc), |ui| {
+            let busy = matches!(state, State::Checking | State::Downloading(_) | State::Installing);
+            clicked = th::button(ui, th::Btn::Outline, None, "Rechercher", Some(150.0), !busy).clicked();
+        });
+    });
+    clicked
+}
+
 fn toggle_row(ui: &mut egui::Ui, last: bool, label: &str, desc: &str, value: &mut bool) {
     row(ui, last, |ui| {
         split_row(ui, vec2(52.0, 30.0), label, (!desc.is_empty()).then_some(desc), |ui| {
@@ -1457,6 +1518,20 @@ impl GuiApp {
     }
 
     fn home_ui(&mut self, ui: &mut egui::Ui) {
+        let mut update_action = None;
+        self.home_inner(ui, &mut update_action);
+        match update_action {
+            Some(UpdateAction::Install) => match self.updater.install() {
+                // The helper waits for this app to quit, swaps it and opens the new one.
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.toast = Some((format!("Mise à jour : {e:#}"), Instant::now())),
+            },
+            Some(UpdateAction::Open(url)) => host_ui::open_url(&url),
+            None => {}
+        }
+    }
+
+    fn home_inner(&mut self, ui: &mut egui::Ui, update_action: &mut Option<UpdateAction>) {
         let hosts = self.all_hosts();
         let status = self.status.lock().unwrap().clone();
         let mut action: Option<(u8, HostRef)> = None;
@@ -1464,6 +1539,7 @@ impl GuiApp {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             column(ui, 1120.0, |ui, w| {
                 ui.add_space(40.0);
+                *update_action = update_card(ui, &self.updater.state());
                 // "Add a host" toggle, right-aligned.
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 48.0), Layout::right_to_left(Align::Center), |ui| {
                     let open = self.show_add;
@@ -1837,6 +1913,8 @@ impl GuiApp {
         let scroll = Rect::from_min_max(pos2(main_left, body.top()), body.max);
         let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(scroll).layout(Layout::top_down(Align::Min)));
         let mics = self.mics.get_or_insert_with(moon_media::audio_io::input_devices).clone();
+        let update = self.updater.state();
+        let mut check = false;
         let (s, tops, jump) = (&mut self.settings, &mut self.section_tops, &mut self.settings_jump);
         let out = egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut sui, |ui| {
             ui.set_width(main_w);
@@ -1897,7 +1975,11 @@ impl GuiApp {
                 (s.min_latency, s.vsync) = (mode == 1, mode == 2);
             });
             section(ui, 3, SECTIONS[3], tops, jump, |ui| {
-                toggle_row(ui, true, "Quitter l'application sur l'hôte", "À la fin du stream.", &mut s.quit_app_on_exit);
+                toggle_row(ui, false, "Quitter l'application sur l'hôte", "À la fin du stream.", &mut s.quit_app_on_exit);
+                toggle_row(ui, false, "Mises à jour automatiques", "Signées par 2moon, vérifiées avant l'installation.", &mut s.auto_update);
+                if version_row(ui, &update) {
+                    check = true;
+                }
             });
 
             // Keyboard shortcuts.
@@ -1925,6 +2007,10 @@ impl GuiApp {
             ui.add_space(48.0);
         });
         self.settings_bottom = scrolled_to_bottom(&out);
+        if check {
+            let rt = self.rt.as_ref().expect("tokio runtime");
+            self.updater.check_now(rt);
+        }
         // The bitrate follows the other options while it is the advised one.
         let s = &mut self.settings;
         if before.bitrate_kbps == before.suggested_bitrate() && s.bitrate_kbps == before.bitrate_kbps {

@@ -6,3 +6,4 @@ pub mod fec;
 pub mod video;
 pub mod audio;
 pub mod control;
+pub mod update;

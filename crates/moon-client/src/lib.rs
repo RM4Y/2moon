@@ -12,6 +12,7 @@ pub mod screens;
 pub mod session;
 pub mod store;
 pub mod theme;
+pub mod updater;
 pub mod video_gl;
 pub mod window;
 
