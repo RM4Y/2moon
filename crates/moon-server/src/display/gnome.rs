@@ -186,6 +186,71 @@ fn display_name(m: &Monitor) -> String {
     }
 }
 
+/// The monitors on the desktop (`virt`, the session's virtual one, left out) and
+/// the main one's mode in pixels.
+pub fn physical(virt: Option<&str>) -> Result<super::PhysicalScreens> {
+    let virt = virt.map(str::to_string);
+    block(async move {
+        let c = zbus::Connection::session().await?;
+        let (_, monitors, logical, _) = state(&c).await?;
+        let shown = |m: &&Monitor| Some(&m.0 .0) != virt.as_ref() && logical.iter().any(|l| l.5.contains(&m.0));
+        let real: Vec<&Monitor> = monitors.iter().filter(shown).collect();
+        let main = real.iter().find(|m| logical.iter().any(|l| l.4 && l.5.contains(&m.0))).or(real.first());
+        let main = main.and_then(|m| current_mode(m)).map(|mm| {
+            // Transforms 1, 3, 5 and 7 turn it by a quarter.
+            let turned = logical.iter().any(|l| l.5.iter().any(|id| Some(id) == main.map(|m| &m.0)) && l.3 % 2 == 1);
+            let (w, h) = if turned { (mm.2, mm.1) } else { (mm.1, mm.2) };
+            Mode { w: w as u32, h: h as u32, hz: mm.3 }
+        });
+        Ok(super::PhysicalScreens { count: real.len() as u32, main })
+    })
+}
+
+/// A real monitor as it was: (x, y, scale, transform, primary, connector, mode id).
+pub type Placed = (i32, i32, f64, u32, bool, String, String);
+
+/// Simple: the virtual monitor alone on the desktop (temporary configuration, not
+/// saved); returns the real monitors as they were.
+pub fn only_virtual(virt: &str) -> Result<Vec<Placed>> {
+    let virt = virt.to_string();
+    block(async move {
+        let c = zbus::Connection::session().await?;
+        let (serial, monitors, logical, _) = state(&c).await?;
+        let vmon = monitors.iter().find(|m| m.0 .0 == virt).context("the virtual monitor is gone")?;
+        let vmode = current_mode(vmon).context("the virtual monitor has no mode")?;
+        let vlog = logical.iter().find(|l| l.5.contains(&vmon.0)).context("the virtual monitor is not on the desktop")?;
+        let mut before = Vec::new();
+        for l in &logical {
+            for id in l.5.iter().filter(|id| id.0 != virt) {
+                if let Some(mode) = monitors.iter().find(|m| m.0 == *id).and_then(current_mode) {
+                    before.push((l.0, l.1, l.2, l.3, l.4, id.0.clone(), mode.0.clone()));
+                }
+            }
+        }
+        let config: Vec<LogicalConfig> = vec![(0, 0, vlog.2, vlog.3, true, vec![(virt.clone(), vmode.0.clone(), Props::new())])];
+        c.call_method(Some(DEST), PATH, Some(DEST), "ApplyMonitorsConfig", &(serial, 1u32, config, Props::new())).await.context("Mutter refused the virtual monitor alone")?;
+        Ok(before)
+    })
+}
+
+/// The real monitors back as they were (those still connected).
+pub fn put_back(before: Vec<Placed>) -> Result<()> {
+    block(async move {
+        let c = zbus::Connection::session().await?;
+        let (serial, monitors, _, _) = state(&c).await?;
+        let mut kept: Vec<Placed> = before.into_iter().filter(|p| monitors.iter().any(|m| m.0 .0 == p.5 && m.1.iter().any(|x| x.0 == p.6))).collect();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        if !kept.iter().any(|p| p.4) {
+            kept[0].4 = true;
+        }
+        let config: Vec<LogicalConfig> = kept.into_iter().map(|(x, y, scale, transform, primary, conn, mode)| (x, y, scale, transform, primary, vec![(conn, mode, Props::new())])).collect();
+        c.call_method(Some(DEST), PATH, Some(DEST), "ApplyMonitorsConfig", &(serial, 1u32, config, Props::new())).await.context("Mutter refused the layout from before")?;
+        Ok(())
+    })
+}
+
 /// The monitors for the display menu; `virt` is the virtual monitor's connector.
 /// Ids are positions in Mutter's list (stable during a session).
 pub fn layout(virt: &str) -> Result<super::Layout> {
@@ -212,7 +277,7 @@ pub fn layout(virt: &str) -> Result<super::Layout> {
         let mode = vprops.and_then(|p| p.get("color-mode")).and_then(|v| u32::try_from(&**v).ok());
         let can = vprops.and_then(|p| p.get("supported-color-modes")).and_then(|v| <Vec<u32>>::try_from(v.try_clone().ok()?).ok()).is_some_and(|m| m.contains(&1));
         let hdr = super::hdr_word(can || mode == Some(1), mode == Some(1));
-        Ok(super::Layout { supported: true, reason: String::new(), mirror, virtual_main, screens, scale, scales, hdr })
+        Ok(super::Layout { supported: true, reason: String::new(), mirror, virtual_main, screens, scale, scales, hdr, ..Default::default()  })
     })
 }
 

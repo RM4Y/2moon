@@ -13,7 +13,7 @@ use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObje
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK};
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTUPINFOW,
 };
 
@@ -117,6 +117,8 @@ pub struct UserProcess {
     process: HANDLE,
     job: HANDLE,
     pid: u32,
+    /// The process is in `job` (else `stop` ends its process tree another way).
+    in_job: bool,
 }
 
 unsafe impl Send for UserProcess {}
@@ -135,12 +137,16 @@ impl UserProcess {
                     return Err(e);
                 }
             };
-            if let Err(e) = AssignProcessToJobObject(job, pi.hProcess) {
-                warn!("app not in a job object ({e}): quitting may leave its programs running");
-            }
+            let in_job = match AssignProcessToJobObject(job, pi.hProcess) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("app not in a job object ({e}): it will be stopped through its process tree");
+                    false
+                }
+            };
             ResumeThread(pi.hThread);
             let _ = CloseHandle(pi.hThread);
-            Ok(Self { process: pi.hProcess, job, pid: pi.dwProcessId })
+            Ok(Self { process: pi.hProcess, job, pid: pi.dwProcessId, in_job })
         }
     }
 
@@ -155,8 +161,31 @@ impl UserProcess {
     /// Stop the command and everything it started.
     pub fn stop(self) {
         info!("stopping app (pid {})", self.pid);
-        unsafe {
-            let _ = TerminateJobObject(self.job, 1);
+        if self.in_job {
+            match unsafe { TerminateJobObject(self.job, 1) } {
+                Ok(()) => return,
+                Err(e) => warn!("cannot stop the app's job ({e}): stopping its process tree"),
+            }
+        }
+        self.kill_tree();
+    }
+
+    /// Without the job: `taskkill /T` ends `cmd` and the programs it started
+    /// (found by parent process id); the process itself at least, if that fails.
+    fn kill_tree(&self) {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let killed = std::process::Command::new(format!(r"{root}\System32\taskkill.exe"))
+            .args(["/T", "/F", "/PID", &self.pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !killed {
+            unsafe {
+                if let Err(e) = TerminateProcess(self.process, 1) {
+                    warn!("cannot stop the app (pid {}): {e}", self.pid);
+                }
+            }
         }
     }
 }

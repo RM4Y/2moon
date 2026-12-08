@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     fn session(encrypted: bool) -> LaunchSession {
-        LaunchSession { app_id: 1, width: 1920, height: 1080, fps: 60, rikey: [0; 16], rikeyid: 0, client_ip: [192, 168, 1, 20].into(), ss_ping_payload: [b'a'; 16], control_connect_data: 7, rtsp_encrypted: encrypted, mirror_host_screen: false }
+        LaunchSession { app_id: 1, width: 1920, height: 1080, fps: 60, rikey: [0; 16], rikeyid: 0, client_ip: [192, 168, 1, 20].into(), ss_ping_payload: [b'a'; 16], control_connect_data: 7, rtsp_encrypted: encrypted, screen_mode: None }
     }
 
     #[test]

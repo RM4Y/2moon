@@ -142,6 +142,8 @@ async fn run() -> Result<()> {
         .init();
     // Without a console (Windows service) errors and panics must reach the log too.
     std::panic::set_hook(Box::new(|p| tracing::error!("panic: {p}")));
+    #[cfg(windows)]
+    win::set_dpi_aware();
     let r = serve(args).await;
     if let Err(e) = &r {
         tracing::error!("{e:#}");
@@ -242,9 +244,11 @@ async fn serve(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    // A virtual display left by a host that died: settings and device put back.
+    // A virtual display or screens switched off by a host that died: put back.
+    display::startup_cleanup(&host.cfg.state_dir);
+    // Under the service: stop cleanly when it asks (microphone and displays put back).
     #[cfg(windows)]
-    display::startup_cleanup();
+    win::service::watch_stop(host.clone());
     #[cfg(target_os = "linux")]
     if host.cfg.video_source == state::VideoSourceKind::Portal {
         let cap = portal::PortalCapture::open(&host.cfg.state_dir, 60).await?;

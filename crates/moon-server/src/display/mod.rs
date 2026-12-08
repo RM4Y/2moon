@@ -24,6 +24,7 @@ pub fn client_scale() -> Option<f64> {
 }
 
 use anyhow::Result;
+use moon_proto::screen::ScreenMode;
 use tracing::{info, warn};
 
 #[cfg(target_os = "linux")]
@@ -39,9 +40,12 @@ mod wlroots;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
-pub use win32::{capture_target, startup_cleanup};
+pub use win32::capture_target;
 #[cfg(target_os = "linux")]
 mod x11;
+pub mod physical;
+pub(crate) mod screens_off;
+pub use physical::PhysicalScreens;
 
 /// A display of the host, for the client's display menu. Desktop coordinates in
 /// points (macOS) with the main display at the origin.
@@ -56,6 +60,83 @@ pub struct Screen {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+/// The host's state directory, where the screens a session switched off are
+/// written down (see [`screens_off`]).
+static STATE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
+    STATE_DIR.lock().unwrap().clone()
+}
+
+/// At the host's start: what a host that died left behind is put back (Windows:
+/// the VDD display; elsewhere: the screens Simple switched off).
+pub fn startup_cleanup(dir: &std::path::Path) {
+    *STATE_DIR.lock().unwrap() = Some(dir.to_path_buf());
+    #[cfg(windows)]
+    win32::startup_cleanup();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let off = screens_off::read(dir);
+        if off.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let back = mac::startup_cleanup(&off);
+        #[cfg(target_os = "linux")]
+        let back = linux_startup_cleanup(&off);
+        // Not back (display server not ready yet?): tried again at the next start.
+        if back {
+            screens_off::clear(dir);
+        }
+    }
+}
+
+/// KDE keeps outputs switched off: those a host that died left off come back.
+/// (GNOME's change is temporary: Mutter puts its saved layout back by itself.)
+#[cfg(target_os = "linux")]
+fn linux_startup_cleanup(off: &[String]) -> bool {
+    match kde::enable(off) {
+        Ok(()) => {
+            info!("outputs {off:?} switched back on (left off by a host that stopped)");
+            true
+        }
+        Err(e) => {
+            warn!("outputs {off:?}: switching them back on: {e:#}");
+            false
+        }
+    }
+}
+
+/// The host's real screens now (see [`physical`]).
+pub fn physical_screens_now() -> Result<PhysicalScreens> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::physical_screens()
+    }
+    #[cfg(windows)]
+    {
+        win32::physical_screens()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let virt = LINUX_VIRTUAL.lock().unwrap().clone();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase();
+        match virt {
+            Some((crate::portal::VirtualKind::Kde, name)) => kde::physical(Some(&name)),
+            Some((crate::portal::VirtualKind::Gnome, name)) => gnome::physical(Some(&name)),
+            None if desktop.contains("KDE") => kde::physical(None),
+            None if desktop.contains("GNOME") || desktop.contains("UBUNTU") => gnome::physical(None),
+            // Sway, Hyprland, X11: one screen whose mode changes; its size is not read here.
+            None => Ok(PhysicalScreens { count: 1, main: None }),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        anyhow::bail!("not supported on this system")
+    }
 }
 
 /// What the client's display menu shows and can change.
@@ -76,6 +157,29 @@ pub struct Layout {
     /// HDR of the streamed display: "on", "off", "unsupported" (it cannot be
     /// HDR), "" (not known on this system).
     pub hdr: String,
+    /// The session's screen mode: "simple", "double" or "copy".
+    pub mode: String,
+    /// Simple asked, but the real screens could not be switched off: they mirror
+    /// the 2moon screen instead (macOS).
+    pub simple_fallback: bool,
+}
+
+/// The client asks for the size the real screen already has: stream it as it is
+/// when that is Simple anyway (the only screen). Double still gets a 2moon screen.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn stream_real_screen_as_is(mode: ScreenMode, physical: u32) -> bool {
+    mode == ScreenMode::Simple && physical <= 1
+}
+
+/// The screen mode of the stream running, and whether Simple had to fall back.
+static CURRENT_MODE: Mutex<(ScreenMode, bool)> = Mutex::new((ScreenMode::Double, false));
+
+pub fn set_current_mode(mode: ScreenMode, fallback: bool) {
+    *CURRENT_MODE.lock().unwrap() = (mode, fallback);
+}
+
+pub fn current_mode() -> (ScreenMode, bool) {
+    *CURRENT_MODE.lock().unwrap()
 }
 
 /// HDR state of the streamed display, as `Layout::hdr`.
@@ -178,7 +282,9 @@ pub fn layout(output: &str) -> Layout {
             anyhow::bail!("not supported on this system")
         }
     };
-    r.unwrap_or_else(|e| Layout { reason: format!("Impossible de lire les écrans de l'hôte : {e:#}"), ..Default::default() })
+    let (mode, simple_fallback) = current_mode();
+    let l = r.unwrap_or_else(|e| Layout { reason: format!("Impossible de lire les écrans de l'hôte : {e:#}"), ..Default::default() });
+    Layout { mode: mode.as_str().to_string(), simple_fallback, ..l }
 }
 
 /// Mirror or not, streamed display main or not, and the position of each display
@@ -242,6 +348,26 @@ fn linux_set_layout(mirror: bool, virtual_main: bool, positions: &[(u32, f64, f6
 /// How to put the displays back as they were before the display menu changed them.
 static LAYOUT_RESTORE: Mutex<Option<Restore>> = Mutex::new(None);
 
+/// How to switch back on the real screens Simple switched off (Linux).
+static SIMPLE_UNDO: Mutex<Option<Restore>> = Mutex::new(None);
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn set_simple_undo(undo: Restore) {
+    *SIMPLE_UNDO.lock().unwrap() = Some(undo);
+}
+
+/// The real screens back on, if Simple switched them off: at the session's end, and
+/// before a new stream of the same session lays out its screens again.
+pub fn undo_simple() {
+    let undo = SIMPLE_UNDO.lock().unwrap().take();
+    if let Some(r) = undo {
+        match r() {
+            Ok(()) => info!("Simple: the real screens are back on"),
+            Err(e) => warn!("Simple: switching the real screens back on: {e:#}"),
+        }
+    }
+}
+
 /// Keep `restore` if it is the session's first layout change (the original layout).
 #[allow(dead_code)]
 pub(crate) fn remember_layout(restore: Restore) {
@@ -295,7 +421,7 @@ struct Saved {
 static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
 
 #[cfg(target_os = "linux")]
-fn backend_apply(want: &str, w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
+fn backend_apply(want: &str, w: u32, h: u32, fps: u32, _mode: ScreenMode) -> Result<Option<Changed>> {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let desktop = env("XDG_CURRENT_DESKTOP").to_uppercase();
     let wayland = !env("WAYLAND_DISPLAY").is_empty() || env("XDG_SESSION_TYPE") == "wayland";
@@ -322,28 +448,24 @@ fn backend_apply(want: &str, w: u32, h: u32, fps: u32) -> Result<Option<Changed>
 }
 
 #[cfg(windows)]
-fn backend_apply(want: &str, w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
-    win32::apply(want, w, h, fps)
+fn backend_apply(want: &str, w: u32, h: u32, fps: u32, mode: ScreenMode) -> Result<Option<Changed>> {
+    win32::apply(want, w, h, fps, mode)
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn backend_apply(_: &str, _: u32, _: u32, _: u32) -> Result<Option<Changed>> {
+fn backend_apply(_: &str, _: u32, _: u32, _: u32, _: ScreenMode) -> Result<Option<Changed>> {
     anyhow::bail!("not supported on this system")
 }
 
 /// Switch the captured display (`--output`, empty = the one captured by default)
 /// to `w`×`h`@`fps`. The first change of a session remembers the mode to restore.
-/// `mirror` (macOS): the real displays mirror the virtual one instead of keeping
-/// their own resolution.
-pub fn apply(want: &str, w: u32, h: u32, fps: u32, mirror: bool) {
+/// `mode`: Simple (the virtual display alone) or Double (beside the real screens).
+pub fn apply(want: &str, w: u32, h: u32, fps: u32, mode: ScreenMode) {
     let fps = fps.clamp(24, 360);
     #[cfg(target_os = "macos")]
-    let changed = mac::apply(want, w, h, fps, mirror);
+    let changed = mac::apply(want, w, h, fps, mode);
     #[cfg(not(target_os = "macos"))]
-    let changed = {
-        let _ = mirror;
-        backend_apply(want, w, h, fps)
-    };
+    let changed = backend_apply(want, w, h, fps, mode);
     match changed {
         Ok(Some(c)) => {
             info!("native resolution: '{}' {} -> {}", c.output, c.from, c.to);
@@ -361,6 +483,15 @@ pub fn apply(want: &str, w: u32, h: u32, fps: u32, mirror: bool) {
 
 /// Give the display its mode from before the session (no-op if nothing changed).
 pub fn restore() {
+    put_back_screens();
+    physical::end_session();
+}
+
+/// The screens as before the session (virtual display gone, real ones on, their
+/// layout and mode back), the session going on: at its end, and when a stream of it
+/// switches to Copy.
+pub fn put_back_screens() {
+    undo_simple();
     if let Some(r) = LAYOUT_RESTORE.lock().unwrap().take() {
         match r() {
             Ok(()) => info!("display layout: back as before the session"),
@@ -390,6 +521,51 @@ pub(crate) fn run(cmd: &str, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests sharing SIMPLE_UNDO run one at a time.
+    static UNDO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn put_back_keeps_session_frozen() {
+        let _one = UNDO_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static UNDONE: AtomicBool = AtomicBool::new(false);
+        physical::begin_session();
+        set_simple_undo(Box::new(|| {
+            UNDONE.store(true, Ordering::Relaxed);
+            Ok(())
+        }));
+        // Copy within the session: screens back, but the reading from before stays.
+        put_back_screens();
+        assert!(UNDONE.load(Ordering::Relaxed));
+        assert!(physical::is_frozen());
+        restore();
+        assert!(!physical::is_frozen());
+    }
+
+    #[test]
+    fn simple_undone_once() {
+        let _one = UNDO_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        set_simple_undo(Box::new(|| {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        undo_simple();
+        undo_simple();
+        assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn real_screen_as_is_only_when_nothing_else_changes() {
+        assert!(stream_real_screen_as_is(ScreenMode::Simple, 1));
+        // Double means a 2moon screen beside the real one, even at the same size.
+        assert!(!stream_real_screen_as_is(ScreenMode::Double, 1));
+        assert!(!stream_real_screen_as_is(ScreenMode::Double, 2));
+        // Simple with several screens: the others must go off, so the virtual display.
+        assert!(!stream_real_screen_as_is(ScreenMode::Simple, 2));
+    }
 
     #[test]
     fn neighbours_follow_a_rescaled_screen() {

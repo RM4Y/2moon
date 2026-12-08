@@ -8,12 +8,17 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ACCESS_MASK, TOKEN_ALL_ACCESS};
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
-use windows::Win32::System::Threading::{CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenEventW, OpenProcessToken, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, EVENT_MODIFY_STATE, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+};
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
     ServiceType,
@@ -25,6 +30,18 @@ use windows_service::{define_windows_service, service_dispatcher};
 pub const SERVICE_NAME: &str = "2moon";
 const DISPLAY_NAME: &str = "2moon Host";
 const DESCRIPTION: &str = "2moon game streaming host.";
+
+/// Set by the service to ask its host to stop cleanly (see `watch_stop`).
+const STOP_EVENT: PCWSTR = w!("Global\\2moon-host-stop");
+/// How long the host gets to put the microphone and the displays back (the
+/// virtual display takes a few PowerShell calls) before it is ended.
+const STOP_GRACE: Duration = Duration::from_secs(20);
+
+/// Who may do what with the service (SDDL): the Windows defaults, plus start and
+/// stop (RP, WP) for the signed-in user (IU), so the 2moon app's Host mode can
+/// stop and restart the host without an administrator prompt. Changing or
+/// removing the service still needs an administrator.
+const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 
 /// Handle the service command-line flags; None when none is given.
 pub fn from_args() -> Option<Result<()>> {
@@ -72,9 +89,21 @@ fn install() -> Result<()> {
         command: None,
         actions: Some(vec![ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) }; 3]),
     })?;
+    allow_users_to_control();
     service.start::<OsString>(&[])?;
     println!("service '{SERVICE_NAME}' installed and started");
     Ok(())
+}
+
+/// Let the signed-in user start and stop the service (see `SERVICE_SDDL`). Not
+/// fatal: without it, the app asks for an administrator to do it.
+fn allow_users_to_control() {
+    use std::os::windows::process::CommandExt;
+    match std::process::Command::new("sc.exe").args(["sdset", SERVICE_NAME, SERVICE_SDDL]).creation_flags(CREATE_NO_WINDOW.0).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => println!("cannot let users start and stop the service: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        Err(e) => println!("cannot let users start and stop the service: {e}"),
+    }
 }
 
 fn uninstall() -> Result<()> {
@@ -148,7 +177,8 @@ fn run_service() -> Result<()> {
             controls_accepted: accept,
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 0,
-            wait_hint: Duration::from_secs(10),
+            // Stopping waits for the host to put things back (STOP_GRACE).
+            wait_hint: STOP_GRACE + Duration::from_secs(10),
             process_id: None,
         });
     };
@@ -180,7 +210,7 @@ fn run_service() -> Result<()> {
                 if let Some((h, s)) = &host {
                     if *s != unsafe { WTSGetActiveConsoleSessionId() } {
                         log("console session changed: restarting the host");
-                        stop_host(*h);
+                        stop_host(*h, STOP_GRACE);
                         host = None;
                     }
                 }
@@ -205,20 +235,78 @@ fn run_service() -> Result<()> {
             }
         }
     }
+    set(ServiceState::StopPending, ServiceControlAccept::empty());
     if let Some((h, _)) = host {
-        stop_host(h);
+        stop_host(h, STOP_GRACE);
     }
     log("service stopped");
     set(ServiceState::Stopped, ServiceControlAccept::empty());
     Ok(())
 }
 
-fn stop_host(h: HANDLE) {
+/// Ask the host to stop cleanly (default microphone and displays put back, see
+/// `watch_stop`), and end it if it is still there after `grace`.
+fn stop_host(h: HANDLE, grace: Duration) {
     unsafe {
+        // No event yet: the host is still starting, nothing to put back.
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, STOP_EVENT) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+            if WaitForSingleObject(h, grace.as_millis() as u32) == WAIT_OBJECT_0 {
+                log("host stopped cleanly");
+                let _ = CloseHandle(h);
+                return;
+            }
+            log("host did not stop in time: ending it");
+        }
         let _ = TerminateProcess(h, 0);
         let _ = WaitForSingleObject(h, 5000);
         let _ = CloseHandle(h);
     }
+}
+
+/// Host side, under the service: when the service asks (stop, session change,
+/// uninstall), end the session cleanly and exit. Without this the host used to be
+/// killed, leaving VB-CABLE as the default microphone and the displays changed.
+pub fn watch_stop(host: Arc<crate::state::Host>) {
+    if !super::session::is_system() {
+        return; // started by hand: no service to ask
+    }
+    let event = match unsafe { CreateEventW(None, true, false, STOP_EVENT) } {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!("no stop event for the service ({e}): stopping it will not put the displays back");
+            return;
+        }
+    };
+    unsafe {
+        // Left set by a previous host if the service still held it.
+        let _ = ResetEvent(event);
+    }
+    let raw = event.0 as isize; // HANDLE is not Send
+    let r = std::thread::Builder::new().name("service-stop".into()).spawn(move || {
+        unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) };
+        tracing::info!("stop requested by the service");
+        clean_exit(&host);
+    });
+    if let Err(e) = r {
+        tracing::warn!("stop event thread: {e}");
+    }
+}
+
+/// End the session (virtual microphone, displays back as before), then exit. A
+/// second caller (tray and service at once) waits for the first to finish.
+pub fn clean_exit(host: &crate::state::Host) -> ! {
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    host.stop_stream();
+    crate::display::restore();
+    tracing::info!("host stopped cleanly");
+    std::process::exit(0)
 }
 
 /// Start the host in `session` as SYSTEM (the service's own token, moved to that session).

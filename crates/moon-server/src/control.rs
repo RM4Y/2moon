@@ -127,6 +127,12 @@ fn run(host: Arc<Host>, sock: std::net::UdpSocket, make_injector: Box<dyn Fn() -
             }
         }
         if let Some(c) = client.as_mut() {
+            // The video encoder died for good: end the session rather than leave the
+            // client on a frozen picture.
+            if host.stream_failed() {
+                warn!("the video stream failed; ending the session");
+                host.set_session(None);
+            }
             let gen = *gen_rx.borrow();
             let ended = gen != c.session_gen && host.current_session().is_none();
             if ended || c.last_rx.elapsed() > IDLE_TIMEOUT {

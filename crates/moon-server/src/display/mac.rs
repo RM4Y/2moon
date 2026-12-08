@@ -46,6 +46,9 @@ struct Virtual {
     bounds: (f64, f64, f64, f64),
     mode: Mode,
     mirror: bool,
+    /// Simple: the real displays are switched off (or, `fallback`, mirror it).
+    simple: bool,
+    fallback: bool,
     /// Retina (2x): the desktop is laid out in points of two pixels.
     retina: bool,
     /// Lines the child writes after `ready` (answers to `layout`).
@@ -71,18 +74,37 @@ fn hidpi(w: u32, h: u32, scale: Option<f64>) -> bool {
     }
 }
 
-pub fn apply(want: &str, w: u32, h: u32, fps: u32, mirror: bool) -> Result<Option<Changed>> {
+pub fn apply(want: &str, w: u32, h: u32, fps: u32, mode: moon_proto::screen::ScreenMode) -> Result<Option<Changed>> {
+    let simple = mode == moon_proto::screen::ScreenMode::Simple;
     let to = Mode { w, h, hz: fps as f64 };
-    // Same size: keep it as it is (the display menu may have changed its layout).
-    if VIRTUAL.lock().unwrap().as_ref().is_some_and(|v| same(v.mode, to)) {
+    // Same size and mode: keep it as it is (the display menu may have changed its layout).
+    if VIRTUAL.lock().unwrap().as_ref().is_some_and(|v| same(v.mode, to) && v.simple == simple) {
         return Ok(None);
     }
     // A new size in the same session: start over with a new virtual display.
     teardown();
     let from = main_mode();
-    match spawn(to, mirror) {
+    // Simple: the real displays written down before they go off, for a host that dies.
+    if simple {
+        let real: Vec<String> = online_displays().iter().map(|d| d.to_string()).collect();
+        if let Some(dir) = super::state_dir() {
+            if let Err(e) = super::screens_off::record(&dir, &real) {
+                warn!("virtual display: {e:#}");
+            }
+        }
+    }
+    match spawn(to, simple) {
         Ok(v) => {
-            info!("virtual display {} of {to} is now the main display{} (process {})", v.id, if mirror { ", mirrored by the real ones" } else { "" }, v.child.id());
+            let how = match (v.simple, v.fallback) {
+                (true, false) => ", the real ones are off",
+                (true, true) => ", mirrored by the real ones (macOS refused to switch them off)",
+                _ => "",
+            };
+            info!("virtual display {} of {to} is now the main display{how} (process {})", v.id, v.child.id());
+            super::set_current_mode(mode, v.fallback);
+            if v.simple && !v.fallback {
+                watch_child(v.child.id());
+            }
             *VIRTUAL.lock().unwrap() = Some(v);
             return Ok(Some(Changed {
                 output: VIRTUAL_NAME.into(),
@@ -106,12 +128,12 @@ fn main_mode() -> Mode {
 }
 
 /// Start the child and wait for its display to be up and seen by ScreenCaptureKit.
-fn spawn(mode: Mode, mirror: bool) -> Result<Virtual> {
+fn spawn(mode: Mode, simple: bool) -> Result<Virtual> {
     let exe = std::env::current_exe().context("cannot find moon-server's own path")?;
     let mut child = Command::new(exe)
         .arg(CHILD_ARG)
         .arg(format!("{}x{}@{}", mode.w, mode.h, mode.hz))
-        .arg(if mirror { "mirror" } else { "keep" })
+        .arg(if simple { "simple" } else { "keep" })
         .arg(super::client_scale().map(|s| ((s * 100.0).round() as u32).to_string()).unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -134,15 +156,18 @@ fn spawn(mode: Mode, mirror: bool) -> Result<Virtual> {
     });
     let stdin = child.stdin.take();
     let retina = hidpi(mode.w, mode.h, super::client_scale());
-    let mut v = Virtual { child, stdin, id: 0, bounds: (0.0, 0.0, 0.0, 0.0), mode, mirror, retina, replies };
+    let mut v = Virtual { child, stdin, id: 0, bounds: (0.0, 0.0, 0.0, 0.0), mode, mirror: false, simple, fallback: false, retina, replies };
     let result = (|| {
         let line = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("the virtual display process did not answer"))?;
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
-            ["ready", id, x, y, w, h] => {
+            ["ready", id, x, y, w, h, rest @ ..] => {
                 let num = |s: &str| s.parse::<f64>().map_err(|_| anyhow!("unexpected answer: {line}"));
                 v.id = id.parse().map_err(|_| anyhow!("unexpected answer: {line}"))?;
                 v.bounds = (num(x)?, num(y)?, num(w)?, num(h)?);
+                // `fallback`: Simple, but the real displays mirror it instead of going off.
+                v.fallback = rest.contains(&"fallback");
+                v.mirror = v.fallback;
             }
             ["error", ..] => bail!("{}", line.trim_start_matches("error").trim()),
             _ => bail!("the virtual display process stopped ({})", line.trim()),
@@ -179,7 +204,91 @@ fn stop(mut v: Virtual) {
 /// Remove the virtual display: its process ends and macOS undoes its changes.
 fn teardown() {
     if let Some(v) = VIRTUAL.lock().unwrap().take() {
+        let simple = v.simple;
         stop(v);
+        if simple {
+            if let Some(dir) = super::state_dir() {
+                super::screens_off::clear(&dir);
+            }
+        }
+    }
+}
+
+/// Simple: if the virtual display's process dies on its own (killed), macOS keeps
+/// the real displays off; this process switches them back on.
+fn watch_child(pid: u32) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut guard = VIRTUAL.lock().unwrap();
+        // Stopped by the host, or replaced: nothing to watch any more.
+        let Some(v) = guard.as_mut().filter(|v| v.child.id() == pid) else { return };
+        if !matches!(v.child.try_wait(), Ok(Some(_))) {
+            continue;
+        }
+        warn!("virtual display process {pid} ended on its own: switching the real displays back on");
+        guard.take();
+        drop(guard);
+        if let Some(dir) = super::state_dir() {
+            if startup_cleanup(&super::screens_off::read(&dir)) {
+                super::screens_off::clear(&dir);
+            }
+        }
+        return;
+    });
+}
+
+/// Host start: switch back on the displays a Simple session left off (its host
+/// died); macOS normally does it itself when the virtual display's process ends.
+pub fn startup_cleanup(off: &[String]) -> bool {
+    let ids: Vec<CGDirectDisplayID> = off.iter().filter_map(|s| s.parse().ok()).collect();
+    if ids.is_empty() {
+        return true;
+    }
+    match set_enabled(&ids, true, CGConfigureOption::ForSession) {
+        Ok(()) => {
+            info!("displays {ids:?} switched back on (left off by a host that stopped)");
+            true
+        }
+        Err(e) => {
+            warn!("displays {ids:?}: switching them back on: {e:#}");
+            false
+        }
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// Private CoreGraphics call (used by display utilities such as BetterDisplay):
+    /// a display on or off as part of a configuration.
+    fn CGSConfigureDisplayEnabled(config: CGDisplayConfigRef, display: CGDirectDisplayID, enabled: bool) -> CGError;
+}
+
+/// Switch `ids` on or off in one configuration.
+fn set_enabled(ids: &[CGDirectDisplayID], on: bool, option: CGConfigureOption) -> Result<()> {
+    configure_with(option, |cfg| {
+        for &d in ids {
+            check("CGSConfigureDisplayEnabled", unsafe { CGSConfigureDisplayEnabled(cfg, d, on) })?;
+        }
+        Ok(())
+    })
+}
+
+/// Child side, Simple: the real displays off (for this process only: macOS puts
+/// them back when it ends). Else they mirror the virtual one; Ok(false) then.
+fn switch_off_others(id: CGDirectDisplayID) -> Result<(bool, Vec<CGDirectDisplayID>)> {
+    let others: Vec<CGDirectDisplayID> = active_displays().into_iter().filter(|&d| d != id).collect();
+    if others.is_empty() {
+        return Ok((true, others));
+    }
+    let off = set_enabled(&others, false, CGConfigureOption::ForAppOnly).and_then(|()| wait_for("the real displays to go off", || active_displays().iter().all(|&d| d == id)));
+    match off {
+        Ok(()) => Ok((true, others)),
+        Err(e) => {
+            eprintln!("virtual display: cannot switch the real displays off ({e:#}): they mirror it instead");
+            let _ = set_enabled(&others, true, CGConfigureOption::ForAppOnly);
+            make_main(id, true)?;
+            Ok((false, Vec::new()))
+        }
     }
 }
 
@@ -188,6 +297,7 @@ fn teardown() {
 /// output, then keep it until standard input closes.
 pub fn child_main(spec: &str, layout: &str, scale: &str) -> ! {
     let mirror = layout == "mirror";
+    let simple = layout == "simple";
     let scale = scale.parse::<u32>().ok().filter(|&p| p > 0).map(|p| p as f64 / 100.0);
     // The main display before ours: main again when the virtual one stops being it.
     let real_main = objc2_core_graphics::CGMainDisplayID();
@@ -195,8 +305,9 @@ pub fn child_main(spec: &str, layout: &str, scale: &str) -> ! {
     let mut out = std::io::stdout();
     match made {
         Ok(display) => {
+            let (off_ok, off) = if simple { switch_off_others(display.id).unwrap_or((false, Vec::new())) } else { (true, Vec::new()) };
             let b = objc2_core_graphics::CGDisplayBounds(display.id);
-            let _ = writeln!(out, "ready {} {} {} {} {}", display.id, b.origin.x, b.origin.y, b.size.width, b.size.height);
+            let _ = writeln!(out, "ready {} {} {} {} {}{}", display.id, b.origin.x, b.origin.y, b.size.width, b.size.height, if off_ok { "" } else { " fallback" });
             let _ = out.flush();
             // Commands until the host closes its end, or dies:
             // `layout <mirror 0|1> <virtual main 0|1> [id:x:y ...]`, `scale <retina 0|1>`.
@@ -219,6 +330,9 @@ pub fn child_main(spec: &str, layout: &str, scale: &str) -> ! {
                     Err(e) => writeln!(out, "error {e:#}"),
                 };
                 let _ = out.flush();
+            }
+            if !off.is_empty() {
+                let _ = set_enabled(&off, true, CGConfigureOption::ForAppOnly);
             }
             CGRestorePermanentDisplayConfiguration();
             drop(display);
@@ -302,6 +416,18 @@ fn online_displays() -> Vec<CGDirectDisplayID> {
     ids[..(n as usize).min(ids.len())].to_vec()
 }
 
+/// The real displays (the 2moon one left out) and the main one's mode in pixels.
+pub fn physical_screens() -> Result<super::PhysicalScreens> {
+    let virt = virtual_display().map(|v| v.0);
+    let real: Vec<CGDirectDisplayID> = online_displays().into_iter().filter(|d| Some(*d) != virt).collect();
+    let main = real.iter().copied().find(|d| objc2_core_graphics::CGDisplayIsMain(*d)).or(real.first().copied());
+    let main = main.map(|d| {
+        let (w, h, hz) = crate::mac::sck::display_mode(d);
+        Mode { w: w as u32, h: h as u32, hz }
+    });
+    Ok(super::PhysicalScreens { count: real.len() as u32, main })
+}
+
 /// Host side: the displays and how they are laid out, for the client's menu.
 pub fn layout() -> super::Layout {
     let guard = VIRTUAL.lock().unwrap();
@@ -330,7 +456,7 @@ pub fn layout() -> super::Layout {
         .collect();
     // macOS lays out a virtual display in pixels or, Retina, in points of two pixels.
     let scales = if v.mode.w.is_multiple_of(2) && v.mode.h.is_multiple_of(2) { vec![100, 200] } else { Vec::new() };
-    super::Layout { supported: true, reason: String::new(), mirror: v.mirror, virtual_main: objc2_core_graphics::CGDisplayIsMain(v.id), screens, scale: if v.retina { 200 } else { 100 }, scales, hdr: String::new() }
+    super::Layout { supported: true, reason: String::new(), mirror: v.mirror, virtual_main: objc2_core_graphics::CGDisplayIsMain(v.id), screens, scale: if v.retina { 200 } else { 100 }, scales, hdr: String::new(), ..Default::default()  }
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -538,13 +664,17 @@ fn check(what: &str, e: CGError) -> Result<()> {
 
 /// Run one display configuration, applied for this process only.
 fn configure(f: impl FnOnce(CGDisplayConfigRef) -> Result<()>) -> Result<()> {
+    configure_with(CGConfigureOption::ForAppOnly, f)
+}
+
+fn configure_with(option: CGConfigureOption, f: impl FnOnce(CGDisplayConfigRef) -> Result<()>) -> Result<()> {
     let mut cfg: CGDisplayConfigRef = std::ptr::null_mut();
     check("CGBeginDisplayConfiguration", unsafe { CGBeginDisplayConfiguration(&mut cfg) })?;
     if let Err(e) = f(cfg) {
         unsafe { CGCancelDisplayConfiguration(cfg) };
         return Err(e);
     }
-    check("CGCompleteDisplayConfiguration", unsafe { CGCompleteDisplayConfiguration(cfg, CGConfigureOption::ForAppOnly) })
+    check("CGCompleteDisplayConfiguration", unsafe { CGCompleteDisplayConfiguration(cfg, option) })
 }
 
 /// The virtual display at the origin (so main: menu bar, Dock, new windows). The

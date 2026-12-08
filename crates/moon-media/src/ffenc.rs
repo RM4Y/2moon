@@ -58,6 +58,56 @@ struct Api {
     hwframe_ctx_init: unsafe extern "C" fn(*mut c_void) -> c_int,
     hwframe_get_buffer: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
     avcodec_version: unsafe extern "C" fn() -> std::ffi::c_uint,
+    log_set_callback: unsafe extern "C" fn(Option<LogCallback>),
+}
+
+/// FFmpeg's log callback. Its `va_list` is passed on untouched to
+/// `av_log_format_line2`: on every target 2moon builds for (x86_64 and aarch64 on
+/// Windows, Linux and macOS) a `va_list` parameter travels as one pointer.
+type LogCallback = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void);
+type FormatLine = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void, *mut c_char, c_int, *mut c_int) -> c_int;
+static FORMAT_LINE: OnceLock<FormatLine> = OnceLock::new();
+
+const AV_LOG_ERROR: c_int = 16;
+const AV_LOG_WARNING: c_int = 24;
+
+/// FFmpeg's warnings and errors go to our log (by default they go to stderr, which
+/// nobody sees for the Windows service): they tell why an encoder refused a picture.
+unsafe extern "C" fn ffmpeg_log(avcl: *mut c_void, level: c_int, fmt: *const c_char, vl: *mut c_void) {
+    if level > AV_LOG_WARNING || fmt.is_null() {
+        return;
+    }
+    let Some(format_line) = FORMAT_LINE.get() else { return };
+    // Decoders complain on every lost packet: at most 20 lines every 10 seconds.
+    static WINDOW: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
+    {
+        let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let (start, n) = w.get_or_insert((now, 0));
+        if now.duration_since(*start) > std::time::Duration::from_secs(10) {
+            (*start, *n) = (now, 0);
+        }
+        *n += 1;
+        if *n > 20 {
+            return;
+        }
+    }
+    let mut line = [0 as c_char; 1024];
+    // Each message gets its "[component @ address]" prefix.
+    let mut print_prefix: c_int = 1;
+    unsafe {
+        format_line(avcl, level, fmt, vl, line.as_mut_ptr(), line.len() as c_int, &mut print_prefix);
+        let text = CStr::from_ptr(line.as_ptr()).to_string_lossy();
+        let text = text.trim_end();
+        if text.is_empty() {
+            return;
+        }
+        if level <= AV_LOG_ERROR {
+            tracing::warn!(target: "ffmpeg", "{text}");
+        } else {
+            tracing::info!(target: "ffmpeg", "{text}");
+        }
+    }
 }
 
 fn load() -> std::result::Result<Api, String> {
@@ -160,6 +210,7 @@ fn load() -> std::result::Result<Api, String> {
             hwframe_ctx_init: sym!(avutil, b"av_hwframe_ctx_init\0"),
             hwframe_get_buffer: sym!(avutil, b"av_hwframe_get_buffer\0"),
             avcodec_version: sym!(avcodec, b"avcodec_version\0"),
+            log_set_callback: sym!(avutil, b"av_log_set_callback\0"),
             _avutil: avutil,
             _avcodec: avcodec,
         })
@@ -168,7 +219,18 @@ fn load() -> std::result::Result<Api, String> {
 
 fn api() -> Result<&'static Api> {
     static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
-    API.get_or_init(load).as_ref().map_err(|e| anyhow!("{e}"))
+    API.get_or_init(|| {
+        let api = load()?;
+        unsafe {
+            if let Ok(f) = api._avutil.get::<FormatLine>(b"av_log_format_line2\0") {
+                let _ = FORMAT_LINE.set(*f);
+                (api.log_set_callback)(Some(ffmpeg_log));
+            }
+        }
+        Ok(api)
+    })
+    .as_ref()
+    .map_err(|e| anyhow!("{e}"))
 }
 
 fn err_str(code: c_int) -> String {
@@ -409,7 +471,10 @@ impl FfmpegEncoder {
                 ("b", bps.to_string()),
                 ("maxrate", bps.to_string()),
                 // A VBV of about one frame keeps every frame close to the average size.
-                ("bufsize", (bps / fps.max(1) as u64 * 2).to_string()),
+                // Intel Quick Sync HEVC / AV1 skip a picture that does not fit (FFmpeg:
+                // "Invalid FrameType:0", "Invalid data found"): with 2 frames, 4 pictures
+                // in 10 of a busy screen were lost (examples/qsv_stress.rs); 8 frames: none.
+                ("bufsize", (bps / fps.max(1) as u64 * if codec == "hevc_qsv" || codec == "av1_qsv" { 8 } else { 2 }).to_string()),
                 ("g", "2147483647".into()),
                 ("bf", "0".into()),
                 ("refs", max_refs.max(1).to_string()),

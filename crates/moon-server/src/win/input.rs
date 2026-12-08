@@ -157,7 +157,8 @@ fn button_flags(button: u8, down: bool) -> Option<(MOUSE_EVENT_FLAGS, i32)> {
 /// Client position (x, y in a w x h view) to SendInput's absolute coordinates
 /// (0..65535 over the virtual desktop), on the display being captured.
 fn absolute(x: i16, y: i16, w: i16, h: i16) -> (i32, i32) {
-    let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1)) };
+    // In physical pixels, like CAPTURED_RECT (DXGI): Windows scales them otherwise.
+    let (vx, vy, vw, vh) = crate::win::physical_pixels(|| unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1)) });
     let (ox, oy, ow, oh) = crate::win::capture::CAPTURED_RECT.lock().unwrap().unwrap_or((vx, vy, vw, vh));
     let (w, h) = ((w as i64).max(1), (h as i64).max(1));
     let px = ox as i64 + (x as i64).clamp(0, w - 1) * ow as i64 / w;

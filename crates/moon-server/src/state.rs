@@ -1,5 +1,6 @@
 //! Host state: identity, paired clients, pending pairings and the active session.
 
+use moon_proto::screen::ScreenMode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,9 +47,9 @@ pub struct LaunchSession {
     /// pings and control connections without the connect data are then refused, as
     /// they would let anyone on the network take over the stream.
     pub rtsp_encrypted: bool,
-    /// 2moon clients: the host's screen mirrors the stream's display (macOS virtual
-    /// display); otherwise it keeps its resolution.
-    pub mirror_host_screen: bool,
+    /// 2moon clients: how the host's own screens are used (`2moonScreen`); None:
+    /// not sent (older clients, Moonlight).
+    pub screen_mode: Option<ScreenMode>,
 }
 
 pub struct Config {
@@ -352,6 +353,18 @@ impl Host {
         // Linux: KDE and GNOME make a virtual monitor of the client's size when the
         // capture starts (the mode changes only if they cannot).
         let native = self.native_resolution_available() && self.settings.get().native_resolution;
+        if native {
+            tokio::task::block_in_place(crate::display::physical::begin_session);
+        }
+        let physical = crate::display::physical::snapshot().map(|p| p.count).unwrap_or(1);
+        let mode = effective_mode(session.screen_mode, physical);
+        crate::display::set_current_mode(mode, false);
+        // Copy: the main screen streamed as it is, no virtual display, no mode change;
+        // what an earlier stream of the session changed is put back first.
+        if mode == ScreenMode::Copy {
+            tokio::task::block_in_place(crate::display::put_back_screens);
+        }
+        let native = native && mode != ScreenMode::Copy;
         #[cfg(target_os = "linux")]
         let virtual_kind = match self.cfg.video_source {
             _ if !native => None,
@@ -363,14 +376,13 @@ impl Host {
         let virtual_kind: Option<()> = None;
         if native && virtual_kind.is_none() {
             let p = self.stream_params();
-            let mirror = session.mirror_host_screen;
-            tokio::task::block_in_place(|| crate::display::apply(&self.cfg.kwin_output, p.width, p.height, p.fps, mirror));
+            tokio::task::block_in_place(|| crate::display::apply(&self.cfg.kwin_output, p.width, p.height, p.fps, mode));
         }
         #[cfg(target_os = "linux")]
         let with_virtual = |src: crate::portal::PipeWireSource| match virtual_kind {
             Some(kind) => {
                 let p = self.stream_params();
-                src.with_virtual(crate::portal::VirtualRequest { kind, w: p.width, h: p.height, mirror: session.mirror_host_screen, output: self.cfg.kwin_output.clone() })
+                src.with_virtual(crate::portal::VirtualRequest { kind, w: p.width, h: p.height, mode, output: self.cfg.kwin_output.clone() })
             }
             None => src,
         };
@@ -472,7 +484,15 @@ impl Host {
         self.mic_socket.as_ref().and(self.cfg.mic_port).filter(|_| crate::mic::available())
     }
 
+    /// The running stream's video pipeline died on an error it could not recover from.
+    pub fn stream_failed(&self) -> bool {
+        self.stream.lock().unwrap().as_ref().is_some_and(|h| h.failed.load(Ordering::Relaxed))
+    }
+
     pub fn stop_stream(&self) {
+        // Simple (KDE, GNOME): the real screens back on while the virtual one is still
+        // there, so the desktop never has no screen at all.
+        crate::display::undo_simple();
         // Removes the virtual microphone and restores the default input.
         drop(self.mic.lock().unwrap().take());
         let h = self.stream.lock().unwrap().take();
@@ -535,10 +555,45 @@ pub async fn listen_any(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
     bind().map_err(|e| anyhow::anyhow!("cannot use TCP port {port} ({e}); is another streaming host running?"))
 }
 
+/// The screen mode a stream gets: Simple on a host without a screen, the asked one
+/// otherwise, and when none is asked what each system did before (Windows: the
+/// virtual display alone; elsewhere beside the real screens).
+pub fn effective_mode(asked: Option<ScreenMode>, physical: u32) -> ScreenMode {
+    match asked {
+        _ if physical == 0 => ScreenMode::Simple,
+        Some(m) => m,
+        None if cfg!(windows) => ScreenMode::Simple,
+        None => ScreenMode::Double,
+    }
+}
+
 /// GNOME on Wayland (Mutter can make virtual monitors).
 #[cfg(target_os = "linux")]
 fn gnome_wayland() -> bool {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let desktop = env("XDG_CURRENT_DESKTOP").to_uppercase();
     (desktop.contains("GNOME") || desktop.contains("UBUNTU")) && (!env("WAYLAND_DISPLAY").is_empty() || env("XDG_SESSION_TYPE") == "wayland")
+}
+
+#[cfg(test)]
+mod screen_mode_tests {
+    use super::effective_mode;
+    use moon_proto::screen::ScreenMode;
+
+    #[test]
+    fn screen_mode_absent_is_default() {
+        let want = if cfg!(windows) { ScreenMode::Simple } else { ScreenMode::Double };
+        assert_eq!(effective_mode(None, 1), want);
+    }
+
+    #[test]
+    fn effective_mode_headless_is_simple() {
+        assert_eq!(effective_mode(Some(ScreenMode::Copy), 0), ScreenMode::Simple);
+        assert_eq!(effective_mode(Some(ScreenMode::Double), 0), ScreenMode::Simple);
+    }
+
+    #[test]
+    fn effective_mode_keeps_choice() {
+        assert_eq!(effective_mode(Some(ScreenMode::Copy), 2), ScreenMode::Copy);
+    }
 }

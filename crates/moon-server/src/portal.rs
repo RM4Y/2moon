@@ -96,7 +96,7 @@ pub struct VirtualRequest {
     pub kind: VirtualKind,
     pub w: u32,
     pub h: u32,
-    pub mirror: bool,
+    pub mode: moon_proto::screen::ScreenMode,
     /// Output whose mode changes instead (`--output`).
     pub output: String,
 }
@@ -104,6 +104,8 @@ pub struct VirtualRequest {
 impl PortalCapture {
     /// A new monitor of the client's size, made primary, and its capture.
     fn open_virtual(v: &VirtualRequest, fps: u32, dmabuf: &[(u32, Vec<u64>)]) -> Result<Arc<Self>> {
+        // A previous stream of this session in Simple: its screens back on first.
+        crate::display::undo_simple();
         // The size and rate go to the compositor through the format negotiation.
         crate::pipewire::set_preferred(Some((v.w, v.h, fps)));
         let (cap, before) = match v.kind {
@@ -130,15 +132,48 @@ impl PortalCapture {
         match placed {
             Ok((area, connector)) => {
                 crate::uinput::set_abs_area(Some(area));
+                if v.mode == moon_proto::screen::ScreenMode::Simple {
+                    simple(v.kind, &connector);
+                }
                 crate::display::set_linux_virtual(Some((v.kind, connector)));
             }
             Err(e) => warn!("virtual monitor: cannot make it the main display: {e:#}"),
         }
-        if v.mirror {
-            info!("virtual monitor: mirroring is macOS only, the host's screens keep their resolution");
-        }
         info!("virtual monitor {}x{}@{fps} ({:?})", v.w, v.h, v.kind);
         Ok(Arc::new(cap))
+    }
+}
+
+/// Simple: the virtual monitor alone, the real ones off until the session ends.
+fn simple(kind: VirtualKind, virt: &str) {
+    let dir = crate::display::state_dir();
+    let done = match kind {
+        VirtualKind::Kde => crate::display::kde::only_virtual(virt).map(|names| {
+            if let Some(dir) = &dir {
+                if let Err(e) = crate::display::screens_off::record(dir, &names) {
+                    warn!("Simple: {e:#}");
+                }
+            }
+            crate::display::set_simple_undo(Box::new(move || {
+                crate::display::kde::enable(&names)?;
+                if let Some(dir) = &dir {
+                    crate::display::screens_off::clear(dir);
+                }
+                Ok(())
+            }));
+        }),
+        VirtualKind::Gnome => crate::display::gnome::only_virtual(virt).map(|before| crate::display::set_simple_undo(Box::new(move || crate::display::gnome::put_back(before)))),
+    };
+    match done {
+        Ok(()) => {
+            // The desktop is now the virtual monitor alone.
+            crate::uinput::set_abs_area(Some((0.0, 0.0, 1.0, 1.0)));
+            info!("Simple: virtual monitor {virt} alone, the real screens are off");
+        }
+        Err(e) => {
+            crate::display::set_current_mode(moon_proto::screen::ScreenMode::Double, false);
+            warn!("Simple: cannot switch the real screens off ({e:#}): they stay beside the virtual monitor");
+        }
     }
 }
 
@@ -282,7 +317,7 @@ impl VideoSource for PipeWireSource {
                 Err(e) => {
                     crate::pipewire::set_preferred(None);
                     warn!("virtual monitor unavailable, changing the display's mode instead: {e:#}");
-                    crate::display::apply(&v.output, v.w, v.h, fps, v.mirror);
+                    crate::display::apply(&v.output, v.w, v.h, fps, v.mode);
                 }
             }
         }

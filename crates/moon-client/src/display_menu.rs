@@ -4,6 +4,7 @@
 //! Everything is remembered: the stream choices in the settings, the screens per host
 //! (put back at the start of each stream).
 
+use moon_proto::screen::ScreenMode;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Rect, Sense, Stroke};
@@ -11,6 +12,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::screens::{self, Ratio};
 use crate::theme as th;
+
+/// What to do about the host's screens before a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// The host does not tell its screens: send no mode.
+    NotAsked,
+    /// It has screens and nothing was picked for it yet.
+    Ask,
+    Use(ScreenMode),
+}
+
+/// From the host's serverinfo and the mode saved for it.
+pub fn launch_mode(info: Option<&crate::http::ServerInfo>, saved: Option<ScreenMode>) -> LaunchMode {
+    match info.and_then(|i| i.physical_screens) {
+        None => LaunchMode::NotAsked,
+        Some(0) => LaunchMode::Use(ScreenMode::Simple),
+        Some(_) => saved.map_or(LaunchMode::Ask, LaunchMode::Use),
+    }
+}
+
+/// A Copy stream: the host's main screen (width, height, Hz) at its size, and the
+/// client's frame rate capped by the screen's (0 Hz: not told).
+pub fn copy_stream(main: (u32, u32, u32), fps: u32) -> (u32, u32, u32) {
+    let (w, h, hz) = main;
+    (w, h, if hz > 0 { fps.min(hz) } else { fps })
+}
 
 /// Picture format, resolution and frame rate of the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +53,10 @@ pub struct StreamChoice {
     /// Couleurs 4:4:4 (sharper text) and HDR exclude each other.
     pub yuv444: bool,
     pub hdr: bool,
+    /// How the host uses its screens; None: it has none, or does not tell.
+    pub screen_mode: Option<ScreenMode>,
+    /// The host's main screen (width, height): the stream's size in Copy.
+    pub copy_size: Option<(u32, u32)>,
 }
 
 /// A host's screen arrangement as the menu last applied it, kept in the settings.
@@ -128,6 +159,12 @@ pub struct HostLayout {
     /// HDR of the 2moon screen: "on", "off", "unsupported", "" (unknown).
     #[serde(default)]
     pub hdr: String,
+    /// The session's screen mode as the host applied it ("simple", "double", "copy").
+    #[serde(default)]
+    pub mode: String,
+    /// Simple asked, but the real screens mirror the 2moon one (macOS refused).
+    #[serde(default)]
+    pub simple_fallback: bool,
 }
 
 pub type Reply = Result<HostLayout, String>;
@@ -262,6 +299,9 @@ impl DisplayMenu {
                         State::Failed(e) => {
                             th::text(ui, format!("Impossible de lire les écrans de l'hôte : {e}"), th::body(15.0), th::WARN);
                         }
+                        State::Ready if self.layout.mode == "copy" => {
+                            th::text(ui, "Recopie : l'écran principal de l'hôte est diffusé tel quel.", th::body(15.0), th::MUTED);
+                        }
                         State::Ready if !self.layout.supported => {
                             th::text(ui, &self.layout.reason, th::body(15.0), th::MUTED);
                         }
@@ -312,13 +352,26 @@ impl DisplayMenu {
         th::eyebrow(ui, "Image du stream", th::MUTED);
         let screen = screens::current(ui.ctx());
         let s = &mut self.stream;
+        if let Some(mode) = s.screen_mode.as_mut() {
+            let modes = [(ScreenMode::Simple, "Simple"), (ScreenMode::Double, "Double"), (ScreenMode::Copy, "Recopie")];
+            let desc = match mode {
+                ScreenMode::Simple => "Seul l'écran 2moon, ceux de l'hôte éteints.",
+                ScreenMode::Double => "L'écran 2moon à côté de ceux de l'hôte.",
+                ScreenMode::Copy => "L'écran de l'hôte tel quel.",
+            };
+            labelled(ui, "Écran de l'hôte", Some(desc), |ui| {
+                th::segmented(ui, mode, &modes, false, 0.0);
+            });
+        }
+        let copy = s.screen_mode == Some(ScreenMode::Copy);
         // Resolution first; its choices follow the format picked below.
         let options = screens::options(Ratio::from_setting(&s.ratio), screen);
         let opts: Vec<((u32, u32), &str)> = options.iter().map(|(r, l)| (*r, l.as_str())).collect();
         let mut res = if s.match_screen { screens::THIS_SCREEN } else { (s.width, s.height) };
-        let desc = screens::describe(screen);
+        let imposed = s.copy_size.map(|(w, h)| format!("Imposée par l'écran de l'hôte ({w}x{h})")).unwrap_or_else(|| "Imposée par l'écran de l'hôte".to_string());
+        let desc = if copy { Some(imposed) } else { screens::describe(screen) };
         labelled(ui, "Résolution", desc.as_deref(), |ui| {
-            th::segmented(ui, &mut res, &opts, true, 0.0);
+            ui.add_enabled_ui(!copy, |ui| th::segmented(ui, &mut res, &opts, true, 0.0));
         });
         s.match_screen = res == screens::THIS_SCREEN;
         if !s.match_screen {
@@ -327,7 +380,7 @@ impl DisplayMenu {
         let before = s.ratio.clone();
         let ratios = screens::RATIOS.map(|(v, l)| (v.to_string(), l));
         labelled(ui, "Format d'image", None, |ui| {
-            th::segmented(ui, &mut s.ratio, &ratios, false, 0.0);
+            ui.add_enabled_ui(!copy, |ui| th::segmented(ui, &mut s.ratio, &ratios, false, 0.0));
         });
         // A new format: the nearest resolution of that format.
         let list: Vec<(u32, u32)> = screens::options(Ratio::from_setting(&s.ratio), screen).iter().map(|o| o.0).filter(|&r| r != screens::THIS_SCREEN).collect();
@@ -366,14 +419,27 @@ impl DisplayMenu {
 
     fn editor(&mut self, ui: &mut egui::Ui) {
         self.scale_row(ui);
+        match self.layout.mode.as_str() {
+            "simple" if self.layout.simple_fallback => {
+                th::text(ui, "Le Mac ne permet pas d'éteindre son écran : il recopie l'écran 2moon.", th::body(13.0), th::FAINT);
+                return;
+            }
+            "simple" => {
+                th::text(ui, "Simple : les écrans de l'hôte sont éteints pendant la session.", th::body(13.0), th::FAINT);
+                return;
+            }
+            _ => {}
+        }
         if !self.has_other_screens() {
             th::text(ui, "Pas d'autre écran sur l'hôte.", th::body(13.0), th::FAINT);
             return;
         }
-        let was_mirror = self.mirror;
-        toggle(ui, "Recopie écran", "Même image sur tous les écrans.", &mut self.mirror, true);
-        if was_mirror && !self.mirror && overlapping(&self.screens) {
-            arrange_in_row(&mut self.screens);
+        // Mirroring the host's screens is the « Recopie » mode now, not a layout.
+        if self.mirror {
+            self.mirror = false;
+            if overlapping(&self.screens) {
+                arrange_in_row(&mut self.screens);
+            }
         }
         let mirror = self.mirror;
         toggle(ui, "Être écran principal", "Barre des menus et nouvelles fenêtres.", &mut self.virtual_main, !mirror);
@@ -608,6 +674,35 @@ fn snap(s: &mut [HostScreen], i: usize, reach: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_stream_follows_host_screen() {
+        // Its size, and the client's rate capped by the screen's.
+        assert_eq!(copy_stream((2560, 1440, 60), 120), (2560, 1440, 60));
+        assert_eq!(copy_stream((2560, 1440, 144), 60), (2560, 1440, 60));
+        // A screen that tells no rate: the client's.
+        assert_eq!(copy_stream((1920, 1080, 0), 90), (1920, 1080, 90));
+    }
+
+    #[test]
+    fn mode_change_restarts() {
+        let a = StreamChoice { match_screen: false, fullscreen: false, ratio: "16:9".into(), width: 1920, height: 1080, fps: 60, yuv444: false, hdr: false, screen_mode: Some(ScreenMode::Double), copy_size: Some((2560, 1440)) };
+        let b = StreamChoice { screen_mode: Some(ScreenMode::Copy), ..a.clone() };
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn launch_mode_cases() {
+        use moon_proto::screen::ScreenMode;
+        let info = |n: Option<u32>| crate::http::ServerInfo { physical_screens: n, ..Default::default() };
+        // A host that tells nothing (older 2moon, other hosts, native resolution off).
+        assert_eq!(launch_mode(Some(&info(None)), Some(ScreenMode::Copy)), LaunchMode::NotAsked);
+        assert_eq!(launch_mode(None, None), LaunchMode::NotAsked);
+        // No screen: Simple, whatever was picked before.
+        assert_eq!(launch_mode(Some(&info(Some(0))), Some(ScreenMode::Copy)), LaunchMode::Use(ScreenMode::Simple));
+        assert_eq!(launch_mode(Some(&info(Some(1))), Some(ScreenMode::Double)), LaunchMode::Use(ScreenMode::Double));
+        assert_eq!(launch_mode(Some(&info(Some(2))), None), LaunchMode::Ask);
+    }
 
     fn sc(id: u32, x: f64, y: f64, w: f64, h: f64) -> HostScreen {
         HostScreen { id, name: String::new(), is_virtual: id == 1, main: false, x, y, w, h }

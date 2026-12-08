@@ -1,6 +1,7 @@
 //! HTTP/HTTPS client side of the GameStream API (serverinfo, pairing,
 //! applist, launch/resume/cancel).
 
+use moon_proto::screen::ScreenMode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use tracing::debug;
 /// Every official client sends this fixed unique id; hosts tell clients apart by certificate.
 pub const UNIQUE_ID: &str = "0123456789ABCDEF";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ServerInfo {
     pub hostname: String,
     pub uuid: String,
@@ -34,6 +35,11 @@ pub struct ServerInfo {
     pub local_ip: String,
     /// 2moon remote access code (given to paired clients only).
     pub remote_id: Option<String>,
+    /// 2moon hosts: their real screens (0: none, the host is headless); None: not
+    /// told (other hosts, native resolution off, not paired).
+    pub physical_screens: Option<u32>,
+    /// Their main screen (width, height, Hz), the size a Copy stream has.
+    pub main_screen: Option<(u32, u32, u32)>,
 }
 
 impl ServerInfo {
@@ -61,8 +67,17 @@ impl ServerInfo {
             busy: p.get("state").map(|s| s.ends_with("_SERVER_BUSY")).unwrap_or(false),
             local_ip: p.get("LocalIP").unwrap_or("").to_string(),
             remote_id: p.get("MoonRemoteId").filter(|s| moon_tunnel::parse_id(s).is_some()).map(String::from),
+            physical_screens: num("MoonPhysicalScreens"),
+            main_screen: p.get("MoonMainScreen").and_then(parse_screen),
         })
     }
+}
+
+/// `WxH@HZ`.
+fn parse_screen(s: &str) -> Option<(u32, u32, u32)> {
+    let (size, hz) = s.split_once('@')?;
+    let (w, h) = size.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?, hz.parse().ok()?))
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +89,9 @@ pub struct LaunchParams {
     pub rikey: [u8; 16],
     pub rikeyid: u32,
     pub audio_channels: u32,
-    /// 2moon extension: the host's screen mirrors the stream (ignored by other hosts).
-    pub mirror_host_screen: bool,
+    /// 2moon extension: how the host uses its own screens (ignored by other hosts);
+    /// None: not sent.
+    pub screen_mode: Option<ScreenMode>,
     /// Scale of this screen in percent (2moon hosts make their virtual display look
     /// the same); 0: not sent.
     pub scale_percent: u32,
@@ -376,9 +392,12 @@ impl GsClient {
             // We support encrypted RTSP (rtspenc://).
             ("corever", "1".into()),
             ("gcmap", "0".into()),
-            ("2moonMirror", (lp.mirror_host_screen as u8).to_string()),
             ("2moonScale", lp.scale_percent.to_string()),
         ];
+        let mut params = params;
+        if let Some(m) = lp.screen_mode {
+            params.push(("2moonScreen", m.as_str().into()));
+        }
         let path = if resume { "/resume" } else { "/launch" };
         let doc = self.https_get(path, &params, Duration::from_secs(60)).await?;
         let r = xml::parse(&doc)?;
@@ -450,5 +469,21 @@ impl ServerCertVerifier for PinnedCert {
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod moon_screen_tests {
+    use super::ServerInfo;
+
+    #[test]
+    fn parse_moon_screens() {
+        let doc = |extra: &str| format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><appversion>7.1.431.-1</appversion>{extra}</root>");
+        let i = ServerInfo::parse(&doc("<MoonPhysicalScreens>2</MoonPhysicalScreens><MoonMainScreen>4096x2304@60</MoonMainScreen>")).unwrap();
+        assert_eq!(i.physical_screens, Some(2));
+        assert_eq!(i.main_screen, Some((4096, 2304, 60)));
+        let i = ServerInfo::parse(&doc("")).unwrap();
+        assert_eq!(i.physical_screens, None);
+        assert_eq!(i.main_screen, None);
     }
 }

@@ -161,6 +161,40 @@ fn is_main(o: &Value) -> bool {
     o["priority"].as_u64() == Some(1) || o["primary"].as_bool() == Some(true)
 }
 
+/// The enabled outputs (`virt`, the session's virtual one, left out) and the main
+/// one's mode in pixels, turned if rotated.
+pub fn physical(virt: Option<&str>) -> Result<super::PhysicalScreens> {
+    let os = outputs()?;
+    let real: Vec<&Value> = os.iter().filter(|o| o["enabled"].as_bool() == Some(true) && o["name"].as_str() != virt).collect();
+    let main = real.iter().find(|o| is_main(o)).or(real.first()).and_then(|o| {
+        let cur = o["currentModeId"].as_str()?;
+        let m = modes(o).into_iter().find(|(_, id)| id == cur)?.0;
+        Some(if matches!(o["rotation"].as_u64(), Some(2) | Some(8)) { Mode { w: m.h, h: m.w, hz: m.hz } } else { m })
+    });
+    Ok(super::PhysicalScreens { count: real.len() as u32, main })
+}
+
+/// Simple: switch off every enabled output but `virt`; returns those switched off.
+pub fn only_virtual(virt: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = outputs()?.iter().filter(|o| o["enabled"].as_bool() == Some(true) && o["name"].as_str() != Some(virt)).filter_map(|o| o["name"].as_str().map(String::from)).collect();
+    switch(&names, "disable")?;
+    Ok(names)
+}
+
+/// Switch `names` back on.
+pub fn enable(names: &[String]) -> Result<()> {
+    switch(names, "enable")
+}
+
+fn switch(names: &[String], what: &str) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let args: Vec<String> = names.iter().map(|n| format!("output.{n}.{what}")).collect();
+    run("kscreen-doctor", &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    Ok(())
+}
+
 /// Scales the outputs had before the menu mirrored them (KDE mirrors by giving
 /// every output the virtual one's logical size, at the same place).
 static SCALES: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
@@ -182,7 +216,7 @@ pub fn layout(virt: &str) -> Result<super::Layout> {
     let scale = (v["scale"].as_f64().unwrap_or(1.0) * 100.0).round() as u32;
     // kscreen-doctor writes "hdr" only for outputs that can do HDR.
     let hdr = super::hdr_word(v.get("hdr").is_some(), v["hdr"].as_bool() == Some(true));
-    Ok(super::Layout { supported: true, reason: String::new(), mirror, virtual_main: is_main(v), screens, scale, scales: super::KDE_SCALES.to_vec(), hdr })
+    Ok(super::Layout { supported: true, reason: String::new(), mirror, virtual_main: is_main(v), screens, scale, scales: super::KDE_SCALES.to_vec(), hdr, ..Default::default()  })
 }
 
 /// The virtual output's scale (1.0 = 100 %).

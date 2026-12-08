@@ -99,10 +99,10 @@ enum Cmd {
         /// Accept HDR (10-bit HEVC / AV1), shown tone-mapped to SDR.
         #[arg(long)]
         hdr: bool,
-        /// 2moon hosts: the host's screen shows the stream, at its size (else it
-        /// keeps its resolution).
-        #[arg(long)]
-        mirror_host_screen: bool,
+        /// 2moon hosts: how the host uses its own screens: simple (the 2moon screen
+        /// alone), double (beside the host's), copy (the host's main screen as it is).
+        #[arg(long, value_parser = |s: &str| moon_proto::screen::ScreenMode::parse(s).ok_or("simple, double or copy"))]
+        screen: Option<moon_proto::screen::ScreenMode>,
     },
 }
 
@@ -240,7 +240,7 @@ async fn main() -> Result<()> {
             }
             let _ = mdns.shutdown();
         }
-        Cmd::Stream { host, app, width, height, fps, bitrate, audio_channels, headless, seconds, quit_on_exit, test_input, codec, software_decode, mic, yuv444, hdr, mirror_host_screen } => {
+        Cmd::Stream { host, app, width, height, fps, bitrate, audio_channels, headless, seconds, quit_on_exit, test_input, codec, software_decode, mic, yuv444, hdr, screen } => {
             use moon_media::encoder::Codec;
             let codec = match codec.to_lowercase().as_str() {
                 "auto" => None,
@@ -264,7 +264,7 @@ async fn main() -> Result<()> {
                 },
                 ..StreamConfig::default()
             };
-            let opts = SessionOptions { stream, app_id: app, audio_output: !headless, decode: true, codec, hw_decode: !software_decode, mic, mic_device: None, yuv444, hdr, zero_copy: None, mirror_host_screen, scale_percent: 0, bitrate_follows_codec: false };
+            let opts = SessionOptions { stream, app_id: app, audio_output: !headless, decode: true, codec, hw_decode: !software_decode, mic, mic_device: None, yuv444, hdr, zero_copy: None, screen_mode: screen, scale_percent: 0, bitrate_follows_codec: false };
             if headless {
                 let first = std::sync::Arc::new(std::sync::Mutex::new(None::<(usize, usize, u32)>));
                 let f2 = first.clone();

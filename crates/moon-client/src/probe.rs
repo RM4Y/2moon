@@ -22,7 +22,7 @@ pub async fn run(c: &GsClient, out: &Path, seconds: u64) -> Result<()> {
         bitrate_kbps: env("MOON_PROBE_BITRATE", 10_000),
         ..StreamConfig::default()
     };
-    let lp = LaunchParams { app_id: c.app_list().await?.first().map(|a| a.id).unwrap_or(1), width: cfg.width, height: cfg.height, fps: cfg.fps, rikey, rikeyid, audio_channels: 2, mirror_host_screen: false, scale_percent: 0 };
+    let lp = LaunchParams { app_id: c.app_list().await?.first().map(|a| a.id).unwrap_or(1), width: cfg.width, height: cfg.height, fps: cfg.fps, rikey, rikeyid, audio_channels: 2, screen_mode: None, scale_percent: 0 };
     let info = c.server_info().await?;
     let url = c.launch(&lp, info.current_game != 0).await?;
     println!("session url: {url}");

@@ -62,8 +62,21 @@ fn set(name: &[u16], m: Mode) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(want: &str, w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
-    match vdd_apply(w, h, fps) {
+pub fn apply(want: &str, w: u32, h: u32, fps: u32, mode: moon_proto::screen::ScreenMode) -> Result<Option<Changed>> {
+    let only = mode == moon_proto::screen::ScreenMode::Simple;
+    let physical = super::physical::snapshot().map(|p| p.count).unwrap_or(1);
+    // The client asks for the size of the screen itself: stream that screen as it is.
+    if VDD_OUTPUT.lock().unwrap().is_none() && super::stream_real_screen_as_is(mode, physical) {
+        if let Ok(output) = device(want) {
+            let name = wide(&output);
+            let mut dm = new_devmode();
+            if unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() && dm.dmPelsWidth == w && dm.dmPelsHeight == h {
+                tracing::info!("{output} is already {w}x{h}: streaming it as it is (no virtual display)");
+                return Ok(None);
+            }
+        }
+    }
+    match vdd_apply(w, h, fps, only) {
         Ok(Some(c)) => return Ok(Some(c)),
         Ok(None) if VDD_OUTPUT.lock().unwrap().is_some() => return Ok(None),
         Ok(None) => {}
@@ -148,6 +161,20 @@ fn attached() -> Vec<Attached> {
     out
 }
 
+/// The real displays on the desktop (the 2moon VDD one left out) and the main
+/// one's mode.
+pub fn physical_screens() -> Result<super::PhysicalScreens> {
+    let vdd = vdd_output();
+    let real: Vec<Attached> = attached().into_iter().filter(|a| Some(&a.1) != vdd.as_ref()).collect();
+    let main = real.iter().find(|a| a.3).or(real.first()).map(|a| {
+        let name = wide(&a.1);
+        let mut dm = new_devmode();
+        let hz = if unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() { dm.dmDisplayFrequency as f64 } else { 60.0 };
+        Mode { w: a.6 as u32, h: a.7 as u32, hz }
+    });
+    Ok(super::PhysicalScreens { count: real.len() as u32, main })
+}
+
 pub fn layout(want: &str) -> Result<super::Layout> {
     let captured = device(want)?;
     let list = attached();
@@ -165,7 +192,7 @@ pub fn layout(want: &str) -> Result<super::Layout> {
     // real displays keep the user's own setting.
     let (scale, scales) = vdd_output().filter(|v| *v == captured).and_then(|v| dpi_scale(&v).ok()).unwrap_or((0, Vec::new()));
     let hdr = advanced_color(&captured).map(|(can, on)| super::hdr_word(can, on)).unwrap_or_default();
-    Ok(super::Layout { supported: true, reason: String::new(), mirror: *CLONED.lock().unwrap(), virtual_main, screens, scale, scales, hdr })
+    Ok(super::Layout { supported: true, reason: String::new(), mirror: *CLONED.lock().unwrap(), virtual_main, screens, scale, scales, hdr, ..Default::default()  })
 }
 
 // ---- Scale of a display (Settings › System › Display › Scale) ----------------
@@ -220,6 +247,80 @@ fn source_of(gdi: &str) -> Result<(LUID, u32)> {
         }
     }
     bail!("no display configuration source for {gdi}")
+}
+
+/// Make `gdi` the only display on the desktop, at the origin and (if Windows takes
+/// it) of `mode`: the other screens go dark for the session. Not saved in Windows'
+/// display database: `back_to_saved_layout` gives the usual layout back.
+fn only_display(gdi: &str, mode: Mode) -> Result<()> {
+    use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG};
+    const INVALID: u32 = 0xffff_ffff;
+    let (mut np, mut nm) = (0u32, 0u32);
+    let r = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) };
+    anyhow::ensure!(r.0 == 0, "GetDisplayConfigBufferSizes failed ({})", r.0);
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    let r = unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) };
+    anyhow::ensure!(r.0 == 0, "QueryDisplayConfig failed ({})", r.0);
+    paths.truncate(np as usize);
+    modes.truncate(nm as usize);
+    let (adapter, id) = source_of(gdi)?;
+    let mut path = *paths
+        .iter()
+        .find(|p| p.sourceInfo.id == id && p.sourceInfo.adapterId.LowPart == adapter.LowPart && p.sourceInfo.adapterId.HighPart == adapter.HighPart)
+        .context("no display path for the virtual display")?;
+    if paths.len() == 1 {
+        return Ok(());
+    }
+    // Only the modes this path uses, renumbered.
+    let mut kept = Vec::new();
+    unsafe {
+        let s = path.sourceInfo.Anonymous.modeInfoIdx;
+        if s != INVALID && (s as usize) < modes.len() {
+            let mut m = modes[s as usize];
+            m.Anonymous.sourceMode.position.x = 0;
+            m.Anonymous.sourceMode.position.y = 0;
+            m.Anonymous.sourceMode.width = mode.w;
+            m.Anonymous.sourceMode.height = mode.h;
+            path.sourceInfo.Anonymous.modeInfoIdx = kept.len() as u32;
+            kept.push(m);
+        }
+        let t = path.targetInfo.Anonymous.modeInfoIdx;
+        if t != INVALID && (t as usize) < modes.len() {
+            path.targetInfo.Anonymous.modeInfoIdx = kept.len() as u32;
+            kept.push(modes[t as usize]);
+        }
+    }
+    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    let r = unsafe { SetDisplayConfig(Some(&[path]), Some(&kept), flags) };
+    if r != 0 {
+        // The size refused: keep the display's own and only switch the others off.
+        unsafe {
+            let s = path.sourceInfo.Anonymous.modeInfoIdx;
+            if s != INVALID && (s as usize) < kept.len() {
+                let orig = paths.iter().find(|p| p.sourceInfo.id == id).map(|p| p.sourceInfo.Anonymous.modeInfoIdx).unwrap_or(INVALID);
+                if orig != INVALID && (orig as usize) < modes.len() {
+                    kept[s as usize].Anonymous.sourceMode.width = modes[orig as usize].Anonymous.sourceMode.width;
+                    kept[s as usize].Anonymous.sourceMode.height = modes[orig as usize].Anonymous.sourceMode.height;
+                }
+            }
+        }
+        let r2 = unsafe { SetDisplayConfig(Some(&[path]), Some(&kept), flags) };
+        anyhow::ensure!(r2 == 0, "SetDisplayConfig(only the virtual display) failed ({r}, then {r2})");
+        tracing::warn!("virtual display (VDD): Windows refused {mode} ({r}); kept its own size");
+    }
+    Ok(())
+}
+
+/// The layout Windows has saved for the screens connected now (the usual one).
+fn back_to_saved_layout() {
+    use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_DATABASE_CURRENT};
+    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
+    if r != 0 || !wait_until(5, || !attached().is_empty()) {
+        tracing::warn!("display layout: the saved layout did not come back ({r}): extending the desktop");
+        let _ = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+        wait_until(5, || !attached().is_empty());
+    }
 }
 
 /// (recommended index in `DPI_VALUES`, min step, current step, max step).
@@ -376,17 +477,20 @@ pub fn set_layout(want: &str, mirror: bool, virtual_main: bool, positions: &[(u3
 //
 // VDD takes its modes from `vdd_settings.xml` when its device starts: for a session,
 // 2moon writes the client's mode there (one monitor), (re)starts the device, makes
-// the new display the main one and captures it. At the end the file and the device
-// go back as they were. A host that died meanwhile does it at its next start.
+// the new display the main one and captures it. At the end the file goes back as it
+// was and the device is switched off: the virtual display exists only during a
+// session. A host that died meanwhile does it at its next start.
 
 use std::path::PathBuf;
 
 /// The session's VDD display (\\.\DISPLAYn) and its mode: capture and menu use it.
 static VDD_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 static VDD_MODE: Mutex<Option<Mode>> = Mutex::new(None);
+/// The session's VDD display is the only one (Simple).
+static VDD_ONLY: Mutex<bool> = Mutex::new(false);
 
-/// Backup of the settings file (marker below if there was none), and the device's
-/// state before the session ("enabled" / "disabled").
+/// Backup of the settings file (marker below if there was none). The `STATE_EXT`
+/// file (the device's state before the session) was written by older versions.
 const BACKUP_EXT: &str = "xml.2moon";
 const STATE_EXT: &str = "xml.2moon-state";
 const NO_FILE: &str = "<!-- 2moon: no settings file before -->";
@@ -451,6 +555,18 @@ fn vdd_output() -> Option<String> {
     None
 }
 
+/// A VDD display exists but is not part of the desktop.
+fn vdd_detached() -> bool {
+    (0..32u32).map_while(|i| {
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        unsafe { EnumDisplayDevicesW(PCWSTR::null(), i, &mut dd, 0) }.as_bool().then_some(dd)
+    })
+    .any(|dd| {
+        let (desc, id) = (utf16(&dd.DeviceString), utf16(&dd.DeviceID).to_lowercase());
+        dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0 == 0 && (desc.contains("Virtual Display") || id.contains("mttvdd"))
+    })
+}
+
 /// Replace `<tag>…</tag>` (first one) by `block`, or add it before the end.
 fn put_block(xml: &str, tag: &str, block: &str) -> String {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
@@ -474,36 +590,40 @@ fn settings_for(original: Option<&str>, m: Mode) -> String {
     put_block(&xml, "resolutions", &format!("<resolutions><resolution><width>{}</width><height>{}</height><refresh_rate>{hz}</refresh_rate></resolution></resolutions>", m.w, m.h))
 }
 
-/// Settings file and device as before the session (or before a host that died).
+/// Settings file as before the session (or before a host that died), device off:
+/// the virtual display is only there during a session.
 fn vdd_put_back(v: &Vdd) -> Result<()> {
     let (backup, state) = (v.settings.with_extension(BACKUP_EXT), v.settings.with_extension(STATE_EXT));
-    let Ok(original) = std::fs::read_to_string(&backup) else { return Ok(()) };
-    if original == NO_FILE {
-        let _ = std::fs::remove_file(&v.settings);
-    } else {
-        std::fs::write(&v.settings, original).context("cannot restore vdd_settings.xml")?;
+    if let Ok(original) = std::fs::read_to_string(&backup) {
+        if original == NO_FILE {
+            let _ = std::fs::remove_file(&v.settings);
+        } else {
+            std::fs::write(&v.settings, original).context("cannot restore vdd_settings.xml")?;
+        }
     }
-    let was_enabled = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == "enabled");
     if v.enabled {
         set_enabled(&v.instance, false)?;
-    }
-    if was_enabled {
-        // Started again so it reads its own settings.
-        set_enabled(&v.instance, true)?;
     }
     let _ = std::fs::remove_file(&backup);
     let _ = std::fs::remove_file(&state);
     Ok(())
 }
 
-/// At the host's start: undo what a session left behind if the host died.
+/// At the host's start: no virtual display outside a session (one a dead host left
+/// behind, or one VDD's installer switched on), and its settings file as it was.
 pub fn startup_cleanup() {
     match find_vdd() {
-        Ok(Some(v)) if v.settings.with_extension(BACKUP_EXT).exists() => match vdd_put_back(&v) {
-            Ok(()) => tracing::info!("virtual display (VDD): settings and device put back after an unfinished session"),
-            Err(e) => tracing::warn!("virtual display (VDD): putting back after an unfinished session: {e:#}"),
+        Ok(Some(v)) if v.enabled || v.settings.with_extension(BACKUP_EXT).exists() => match vdd_put_back(&v) {
+            Ok(()) => {
+                // Was it the only display (host died mid-session)? The real screens back on.
+                wait_until(5, || vdd_output().is_none());
+                back_to_saved_layout();
+                tracing::info!("virtual display (VDD): switched off until a session needs it")
+            }
+            Err(e) => tracing::warn!("virtual display (VDD): switching it off: {e:#}"),
         },
-        _ => {}
+        Ok(_) => {}
+        Err(e) => tracing::debug!("virtual display (VDD): {e:#}"),
     }
 }
 
@@ -520,21 +640,27 @@ fn wait_until(secs: u64, mut ok: impl FnMut() -> bool) -> bool {
 
 /// A VDD display of the client's mode, main display at the origin, the others to
 /// its right as they were. `None`: VDD is not installed.
-fn vdd_apply(w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
+/// `only` (Simple): the VDD display alone on the desktop, the real screens off;
+/// otherwise (Double) beside them.
+fn vdd_apply(w: u32, h: u32, fps: u32, only: bool) -> Result<Option<Changed>> {
     let to = Mode { w, h, hz: fps as f64 };
-    if VDD_MODE.lock().unwrap().is_some_and(|m| same(m, to)) {
+    if VDD_MODE.lock().unwrap().is_some_and(|m| same(m, to)) && *VDD_ONLY.lock().unwrap() == only {
         return Ok(None);
     }
     let Some(v) = find_vdd()? else { return Ok(None) };
-    let (backup, state) = (v.settings.with_extension(BACKUP_EXT), v.settings.with_extension(STATE_EXT));
+    // From Simple to Double in the same session: the real screens back on first.
+    if *VDD_ONLY.lock().unwrap() && !only {
+        back_to_saved_layout();
+        *VDD_ONLY.lock().unwrap() = false;
+    }
+    let backup = v.settings.with_extension(BACKUP_EXT);
     if let Some(dir) = v.settings.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    // The settings and state from before 2moon touched them (kept from a first change).
+    // The settings from before 2moon touched them (kept from a first change).
     if !backup.exists() {
         let original = std::fs::read_to_string(&v.settings).unwrap_or_else(|_| NO_FILE.to_string());
         std::fs::write(&backup, original).context("cannot back up vdd_settings.xml")?;
-        std::fs::write(&state, if v.enabled { "enabled" } else { "disabled" })?;
     }
     let original = std::fs::read_to_string(&backup).ok().filter(|s| s != NO_FILE);
     std::fs::write(&v.settings, settings_for(original.as_deref(), to)).context("cannot write vdd_settings.xml")?;
@@ -547,7 +673,16 @@ fn vdd_apply(w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
         wait_until(5, || vdd_output().is_none());
     }
     set_enabled(&v.instance, true)?;
-    if !wait_until(15, || vdd_output().is_some()) {
+    // Projection "PC screen only" (Win+P), remembered by Windows: the display is
+    // there but not on the desktop. Extend it, or the client's RTSP request times out.
+    if !wait_until(3, || vdd_output().is_some()) && vdd_detached() {
+        tracing::info!("virtual display (VDD): present but not on the desktop (projection \"PC screen only\"?): extending the desktop");
+        let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+        if r != 0 {
+            tracing::warn!("virtual display (VDD): SetDisplayConfig(extend) failed ({r})");
+        }
+    }
+    if !wait_until(8, || vdd_output().is_some()) {
         let _ = vdd_put_back(&Vdd { enabled: true, ..v });
         bail!("the VDD display did not come up");
     }
@@ -560,17 +695,34 @@ fn vdd_apply(w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
             tracing::warn!("virtual display (VDD): {e:#}: the picture will be scaled");
         }
     }
-    // Main display at the origin, the others to its right as they were.
-    let list = attached();
-    let me = list.iter().find(|d| d.1 == name).context("the VDD display is not on the desktop")?;
-    let others: Vec<&Attached> = list.iter().filter(|d| d.1 != name).collect();
-    let (left, top) = (others.iter().map(|d| d.4).min().unwrap_or(0), others.iter().map(|d| d.5).min().unwrap_or(0));
-    let mut positions = vec![(me.0, 0.0, 0.0)];
-    positions.extend(others.iter().map(|d| (d.0, (me.6 + d.4 - left) as f64, (d.5 - top) as f64)));
-    if let Err(e) = place(&positions, me.0) {
-        tracing::warn!("virtual display (VDD): cannot make it the main display: {e:#}");
+    // Simple: the only display during the session, the real screens switched off.
+    // Double: the main display, the real screens to its right as they were.
+    *VDD_ONLY.lock().unwrap() = only;
+    let alone = if only { only_display(&name, to) } else { Err(anyhow::anyhow!("Double: the real screens stay on")) };
+    match alone {
+        Ok(()) => {
+            wait_until(3, || attached().iter().all(|d| d.1 == name));
+            let now = attached();
+            let mode = now.iter().find(|d| d.1 == name).map(|d| format!("{}x{}", d.6, d.7)).unwrap_or_default();
+            tracing::info!("virtual display (VDD) {name} ({mode}) is now the only display; the other screens are off until the end of the session");
+        }
+        Err(e) => {
+            if only {
+                tracing::warn!("virtual display (VDD): cannot switch the other screens off: {e:#}");
+            }
+            // At least the main display, the others to its right as they were.
+            let list = attached();
+            if let Some(me) = list.iter().find(|d| d.1 == name) {
+                let others: Vec<&Attached> = list.iter().filter(|d| d.1 != name).collect();
+                let (left, top) = (others.iter().map(|d| d.4).min().unwrap_or(0), others.iter().map(|d| d.5).min().unwrap_or(0));
+                let mut positions = vec![(me.0, 0.0, 0.0)];
+                positions.extend(others.iter().map(|d| (d.0, (me.6 + d.4 - left) as f64, (d.5 - top) as f64)));
+                if let Err(e) = place(&positions, me.0) {
+                    tracing::warn!("virtual display (VDD): cannot make it the main display: {e:#}");
+                }
+            }
+        }
     }
-    tracing::info!("virtual display (VDD) {name} of {to} is now the main display");
     // The client's scale, so the desktop looks as on its screen.
     if let Some(s) = super::client_scale() {
         match set_dpi_scale(&name, (s * 100.0).round() as u32) {
@@ -587,7 +739,12 @@ fn vdd_apply(w: u32, h: u32, fps: u32) -> Result<Option<Changed>> {
         *VDD_OUTPUT.lock().unwrap() = None;
         *VDD_MODE.lock().unwrap() = None;
         vdd_put_back(&Vdd { instance, enabled: true, settings })?;
-        wait_until(5, || vdd_output().is_none());
+        // The real displays can only be placed once Windows has removed the virtual one.
+        if !wait_until(10, || vdd_output().is_none()) {
+            bail!("the VDD display is still there after switching the device off");
+        }
+        // The real screens back on, as Windows has them saved.
+        back_to_saved_layout();
         // The real displays where they were, the main one first.
         let list = attached();
         let positions: Vec<(u32, f64, f64)> = layout_before

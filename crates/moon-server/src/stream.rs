@@ -19,6 +19,10 @@ use tracing::{debug, info, warn};
 use crate::capture::{AudioSource, VideoSource};
 use crate::gpu::GpuPath;
 
+/// Times a failing video encoder is opened again within a minute before giving up
+/// (or, for H.264, before the software encoder takes over).
+const ENCODER_RETRIES: u32 = 3;
+
 /// Parameters from the client's RTSP ANNOUNCE.
 #[derive(Debug, Clone)]
 pub struct StreamParams {
@@ -103,6 +107,9 @@ pub struct StreamHandle {
     /// Frames the client lost, to invalidate as references (RFI).
     pub invalidate: Arc<Mutex<Option<(u32, u32)>>>,
     pub stats: Arc<StreamStats>,
+    /// The video pipeline stopped on an error it could not recover from: the
+    /// session must end (the client would otherwise keep a frozen picture).
+    pub failed: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -206,6 +213,7 @@ pub fn start(a: StartArgs) -> Result<StreamHandle> {
     let idr = Arc::new(AtomicBool::new(true));
     let invalidate: Arc<Mutex<Option<(u32, u32)>>> = Default::default();
     let stats = Arc::new(StreamStats::default());
+    let failed = Arc::new(AtomicBool::new(false));
     let vpeer = Arc::new(Peer::default());
     let apeer = Arc::new(Peer::default());
     let mut threads = Vec::new();
@@ -218,10 +226,13 @@ pub fn start(a: StartArgs) -> Result<StreamHandle> {
 
     {
         let sock = a.sockets.video.try_clone()?;
-        let (p, stop, idr, stats, src, live, inval) = (a.params.clone(), stop.clone(), idr.clone(), stats.clone(), a.video, a.live.clone(), invalidate.clone());
+        let (p, stop, idr, stats, src, live, inval, failed) = (a.params.clone(), stop.clone(), idr.clone(), stats.clone(), a.video, a.live.clone(), invalidate.clone(), failed.clone());
         threads.push(std::thread::Builder::new().name("video-enc".into()).spawn(move || {
-            if let Err(e) = video_loop(p, src, sock, vpeer, stop, idr, inval, stats, live.clone()) {
+            if let Err(e) = video_loop(p, src, sock, vpeer, stop.clone(), idr, inval, stats, live.clone()) {
                 warn!("video pipeline stopped: {e:#}");
+                if !stop.load(Ordering::Relaxed) {
+                    failed.store(true, Ordering::Relaxed);
+                }
             }
         })?);
     }
@@ -236,7 +247,7 @@ pub fn start(a: StartArgs) -> Result<StreamHandle> {
             }
         })?);
     }
-    Ok(StreamHandle { stop, idr, invalidate, stats, threads })
+    Ok(StreamHandle { stop, idr, invalidate, stats, failed, threads })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,16 +255,23 @@ fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, p
     let fps = p.fps.clamp(1, 240);
     // Windows: waits of 15.6 ms otherwise, too coarse above 60 fps.
     let _timer = moon_media::timer::FineTimer::new();
-    let mut enc = VideoEncoder::open(
-        &p.encoder,
-        Codec::from_format(p.video_format),
-        p.width as usize,
-        p.height as usize,
-        fps,
-        p.bitrate_kbps,
-        // maxNumReferenceFrames=0: the client uses RFI and lets us keep several references.
-        &EncoderOptions { max_refs: if p.max_ref_frames == 0 { 1 } else { p.max_ref_frames }, csc: Csc::from_mode(p.csc_mode), preset: p.nvenc_preset.clone(), rfi: p.max_ref_frames == 0, yuv444: p.yuv444 && !p.hdr, hdr10: p.hdr && Codec::from_format(p.video_format) != Codec::H264 },
-    )?;
+    let codec = Codec::from_format(p.video_format);
+    let open_encoder = |choice: &str| {
+        VideoEncoder::open(
+            choice,
+            codec,
+            p.width as usize,
+            p.height as usize,
+            fps,
+            p.bitrate_kbps,
+            // maxNumReferenceFrames=0: the client uses RFI and lets us keep several references.
+            &EncoderOptions { max_refs: if p.max_ref_frames == 0 { 1 } else { p.max_ref_frames }, csc: Csc::from_mode(p.csc_mode), preset: p.nvenc_preset.clone(), rfi: p.max_ref_frames == 0, yuv444: p.yuv444 && !p.hdr, hdr10: p.hdr && codec != Codec::H264 },
+        )
+    };
+    let mut enc = open_encoder(&p.encoder)?;
+    // Recent encoder errors (forgotten after a minute without one): see `ENCODER_RETRIES`.
+    let mut encode_failures = 0u32;
+    let mut last_failure = Instant::now();
     let mut pk = Packetizer::new(p.packet_size as usize, p.fec_percent, p.min_fec_packets as usize);
     // 4:4:4 only if the encoder could really be opened that way.
     let mut frame = I420Frame::with_format(p.width as usize, p.height as usize, enc.yuv444());
@@ -398,10 +416,58 @@ fn video_loop(p: StreamParams, mut src: Box<dyn VideoSource>, sock: UdpSocket, p
             }
         }
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32;
-        let e = match (use_gpu, frame10.as_ref()) {
-            (true, _) => gpu.as_mut().unwrap().encode(&mut enc, ts as i64, index.wrapping_add(1))?,
-            (false, Some(f)) => enc.encode_p010(f, ts as i64, index.wrapping_add(1))?,
-            (false, None) => enc.encode(&frame, ts as i64, index.wrapping_add(1))?,
+        let r = match (use_gpu, frame10.as_ref()) {
+            (true, _) => gpu.as_mut().unwrap().encode(&mut enc, ts as i64, index.wrapping_add(1)),
+            (false, Some(f)) => enc.encode_p010(f, ts as i64, index.wrapping_add(1)),
+            (false, None) => enc.encode(&frame, ts as i64, index.wrapping_add(1)),
+        };
+        let e = match r {
+            Ok(e) => e,
+            Err(err) => {
+                // A hardware encoder can refuse a picture after a few good ones (seen
+                // with Intel Quick Sync on Windows): open it again, then, for H.264,
+                // fall back to the software encoder, rather than freeze the client.
+                if last_failure.elapsed() > Duration::from_secs(60) {
+                    encode_failures = 0;
+                }
+                last_failure = Instant::now();
+                encode_failures += 1;
+                let err = format!("{err:#}");
+                let software = codec == Codec::H264 && !matches!(enc, VideoEncoder::Software(_));
+                let choice = if encode_failures <= ENCODER_RETRIES {
+                    warn!("video encoder {} failed ({err}); opening it again ({encode_failures}/{ENCODER_RETRIES})", enc.name());
+                    p.encoder.clone()
+                } else if software {
+                    warn!("video encoder {} keeps failing ({err}); switching to the software encoder", enc.name());
+                    "software".to_string()
+                } else {
+                    anyhow::bail!("video encoder {} keeps failing: {err}", enc.name());
+                };
+                // The GPU path uses the encoder's context: it goes first (pictures then
+                // come through memory, converted on the CPU).
+                if gpu.take().is_some() && src.is_dmabuf() {
+                    src.start(fps, &[])?;
+                }
+                drop(std::mem::replace(&mut enc, open_encoder(&choice)?));
+                if encode_failures > ENCODER_RETRIES {
+                    // A fresh start for the new encoder.
+                    encode_failures = 0;
+                }
+                if frame.yuv444 != enc.yuv444() {
+                    let csc = frame.csc;
+                    frame = I420Frame::with_format(p.width as usize, p.height as usize, enc.yuv444());
+                    frame.csc = csc;
+                }
+                if frame10.is_some() != enc.hdr10() {
+                    frame10 = enc.hdr10().then(|| moon_media::hdr::P010Frame::new(p.width as usize, p.height as usize));
+                }
+                live.lock().unwrap().encoder = enc.name().to_string();
+                info!("video: encoding again with {} (new IDR)", enc.name());
+                enc.request_idr();
+                // The memory picture is still there; a GPU one went with the GPU path.
+                have_picture = have_picture && !use_gpu;
+                continue;
+            }
         };
         if e.data.is_empty() {
             continue;

@@ -179,9 +179,9 @@ pub struct SessionOptions {
     /// Zero-copy: let GPU-decoded pictures stay on the GPU while this is true
     /// (the sink must handle [`Decoded::Vaapi`] and clear it if it cannot).
     pub zero_copy: Option<Arc<AtomicBool>>,
-    /// 2moon hosts: the host's own screen shows the stream's picture, at its size
-    /// (else it keeps its resolution and the stream gets a display of its own).
-    pub mirror_host_screen: bool,
+    /// 2moon hosts: how the host uses its own screens (Simple, Double, Copy); None:
+    /// not sent.
+    pub screen_mode: Option<moon_proto::screen::ScreenMode>,
     /// Scale of this screen in percent, for 2moon hosts (0: let the host decide).
     pub scale_percent: u32,
     /// The bitrate is the one advised for H.264: adjust it to the codec picked
@@ -278,7 +278,7 @@ impl Session {
         }
         info!("video codec: {codec:?}{}", if opts.stream.hdr { " 10-bit HDR" } else if opts.stream.yuv444 { " 4:4:4" } else { "" });
         let s = &opts.stream;
-        let lp = LaunchParams { app_id, width: s.width, height: s.height, fps: s.fps, rikey, rikeyid, audio_channels: s.audio_channels, mirror_host_screen: opts.mirror_host_screen, scale_percent: opts.scale_percent };
+        let lp = LaunchParams { app_id, width: s.width, height: s.height, fps: s.fps, rikey, rikeyid, audio_channels: s.audio_channels, screen_mode: opts.screen_mode, scale_percent: opts.scale_percent };
         let resume = info.current_game != 0 && info.current_game == app_id;
         if info.current_game != 0 && !resume {
             info!("another app is running on the host, quitting it first");

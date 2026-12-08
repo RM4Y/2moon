@@ -362,14 +362,21 @@ mod svc {
     use super::*;
     const NAME: &str = "2moon";
 
-    fn sc(args: &[&str]) -> Result<String> {
+    /// sc.exe's exit code is the Windows error code.
+    const ACCESS_DENIED: i32 = 5;
+    const ALREADY_RUNNING: i32 = 1056;
+    const NOT_STARTED: i32 = 1062;
+
+    /// Run sc.exe: its output, or its exit code and output.
+    fn sc_raw(args: &[&str]) -> Result<std::result::Result<String, (i32, String)>> {
         // The app has no console: without CREATE_NO_WINDOW each call flashes one.
         let out = super::hidden("sc.exe").args(args).output()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        if !out.status.success() {
-            bail!("{}", text.trim());
-        }
-        Ok(text)
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if out.status.success() { Ok(text) } else { Err((out.status.code().unwrap_or(-1), text)) })
+    }
+
+    fn sc(args: &[&str]) -> Result<String> {
+        sc_raw(args)?.map_err(|(_, text)| anyhow::anyhow!("{text}"))
     }
 
     pub fn state() -> ServiceState {
@@ -385,12 +392,48 @@ mod svc {
         bail!("installez l'hôte avec l'installateur 2moon pour Windows (2moon-…-windows-x86_64-setup.exe)")
     }
 
-    pub fn start() -> Result<()> {
-        sc(&["start", NAME]).map(|_| ()).context("démarrer le service demande les droits d'administrateur")
+    /// `sc start|stop 2moon`. The service lets the signed-in user do it (moon-server
+    /// --install-service sets its permissions); services installed before need an
+    /// administrator: Windows then asks (UAC).
+    fn control(verb: &str, done_already: i32) -> Result<()> {
+        match sc_raw(&[verb, NAME])? {
+            Ok(_) => Ok(()),
+            Err((code, _)) if code == done_already => Ok(()),
+            Err((ACCESS_DENIED, _)) => elevated(verb, done_already),
+            Err((_, text)) => bail!("{text}"),
+        }
     }
 
+    /// The same, as administrator (UAC prompt).
+    fn elevated(verb: &str, done_already: i32) -> Result<()> {
+        let script = format!("$p = Start-Process -FilePath sc.exe -ArgumentList '{verb}','{NAME}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode");
+        let out = super::hidden("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().context("cannot run PowerShell")?;
+        match out.status.code() {
+            Some(0) => Ok(()),
+            Some(c) if c == done_already => Ok(()),
+            // Start-Process fails (exit 1) when the UAC prompt is refused.
+            Some(1) => bail!("autorisation administrateur refusée : le service n'a pas été modifié"),
+            c => bail!("le service a refusé ({}) : {}", c.unwrap_or(-1), String::from_utf8_lossy(&out.stderr).trim()),
+        }
+    }
+
+    pub fn start() -> Result<()> {
+        control("start", ALREADY_RUNNING).context("démarrage du service 2moon")
+    }
+
+    /// Stop, and wait for the host to have put the displays and the microphone back
+    /// (up to ~30 s), so a start can follow (restart).
     pub fn stop() -> Result<()> {
-        sc(&["stop", NAME]).map(|_| ()).context("arrêter le service demande les droits d'administrateur")
+        control("stop", NOT_STARTED).context("arrêt du service 2moon")?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(35);
+        while std::time::Instant::now() < until {
+            match sc(&["query", NAME]) {
+                Ok(s) if s.contains("STOPPED") => return Ok(()),
+                Err(_) => return Ok(()),
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(300)),
+            }
+        }
+        bail!("le service 2moon ne s'est pas arrêté à temps")
     }
 }
 

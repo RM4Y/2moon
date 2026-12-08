@@ -70,6 +70,9 @@ pub struct Settings {
     /// Screens arranged with the display menu, by host (`HostRef::key`): put back at
     /// the start of each stream.
     pub display_layouts: std::collections::BTreeMap<String, crate::display_menu::SavedLayout>,
+    /// Screen mode picked for a host that has screens (Simple, Double, Copy), by host
+    /// (`HostRef::key`): asked at the first stream, changed in the display menu.
+    pub display_modes: std::collections::BTreeMap<String, moon_proto::screen::ScreenMode>,
     /// Scale picked in the display menu for a host's 2moon screen (percent), by host
     /// (`HostRef::key`): sent at launch instead of this screen's.
     pub host_scales: std::collections::BTreeMap<String, u32>,
@@ -79,7 +82,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { match_screen: true, ratio: "native".into(), width: 1920, height: 1080, fps: 60, scale: 0, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false, display_layouts: Default::default(), host_scales: Default::default(), auto_update: true }
+        Self { match_screen: true, ratio: "native".into(), width: 1920, height: 1080, fps: 60, scale: 0, bitrate_kbps: 20_000, codec: "auto".into(), audio_channels: 2, hw_decode: true, fullscreen: false, quit_app_on_exit: false, show_stats: false, vsync: false, mic: false, mic_device: None, yuv444: false, hdr: false, capture_shortcuts: true, min_latency: false, host_mode: false, display_layouts: Default::default(), display_modes: Default::default(), host_scales: Default::default(), auto_update: true }
     }
 }
 
@@ -159,6 +162,8 @@ enum Screen {
     Apps { host: HostRef, apps: Option<Vec<HostApp>>, error: Option<String> },
     Settings,
     Connecting { host: HostRef, since: Instant },
+    /// First stream to a host that has screens: Simple, Double or Copy?
+    ChooseScreenMode { host: HostRef, app_id: u32 },
     Streaming,
 }
 
@@ -833,7 +838,22 @@ impl GuiApp {
     }
 
     fn launch(&mut self, ctx: &egui::Context, h: HostRef, app_id: u32) {
+        if self.host_launch_mode(&h) == crate::display_menu::LaunchMode::Ask {
+            self.screen = Screen::ChooseScreenMode { host: h, app_id };
+            return;
+        }
         self.launch_after(ctx, h, app_id, None);
+    }
+
+    /// The host's screens as its serverinfo last told them, and the mode saved for it.
+    fn host_launch_mode(&self, h: &HostRef) -> crate::display_menu::LaunchMode {
+        let info = self.status.lock().unwrap().get(&h.key()).and_then(|s| s.info.clone());
+        crate::display_menu::launch_mode(info.as_ref(), self.settings.display_modes.get(&h.key()).copied())
+    }
+
+    /// The host's main screen (width, height), for a Copy stream.
+    fn host_main_screen(&self, h: &HostRef) -> Option<(u32, u32)> {
+        self.status.lock().unwrap().get(&h.key()).and_then(|s| s.info.as_ref()?.main_screen).map(|(w, h, _)| (w, h))
     }
 
     /// Start a stream, once `previous` (the stream it replaces) is stopped.
@@ -855,11 +875,21 @@ impl GuiApp {
         if let Some(&p) = self.settings.host_scales.get(&h.key()) {
             scale_percent = p;
         }
+        // Copy: the host's main screen as it is, at its size (the settings stay as they are).
+        let screen_mode = match self.host_launch_mode(&h) {
+            crate::display_menu::LaunchMode::Use(m) => Some(m),
+            _ => None,
+        };
+        let copy_main = self.status.lock().unwrap().get(&h.key()).and_then(|s| s.info.as_ref()?.main_screen).filter(|_| screen_mode == Some(moon_proto::screen::ScreenMode::Copy));
+        if copy_main.is_some() {
+            scale_percent = 0;
+        }
         let s = &self.settings;
+        let (width, height, fps) = copy_main.map(|m| crate::display_menu::copy_stream(m, s.fps)).unwrap_or((s.width, s.height, s.fps));
         let stream = StreamConfig {
-            width: s.width,
-            height: s.height,
-            fps: s.fps,
+            width,
+            height,
+            fps,
             bitrate_kbps: s.bitrate_kbps,
             audio_channels: s.audio_channels,
             audio_mask: match s.audio_channels {
@@ -869,7 +899,7 @@ impl GuiApp {
             },
             ..StreamConfig::default()
         };
-        let opts = SessionOptions { stream, app_id: Some(app_id), audio_output: true, decode: true, codec: s.codec(), hw_decode: s.hw_decode, mic: s.mic, mic_device: s.mic_device.clone(), yuv444: s.yuv444, hdr: s.hdr, zero_copy: Some(self.video.zero_copy_flag()), mirror_host_screen: false, scale_percent, bitrate_follows_codec: s.codec().is_none() && s.bitrate_kbps == s.suggested_bitrate() };
+        let opts = SessionOptions { stream, app_id: Some(app_id), audio_output: true, decode: true, codec: s.codec(), hw_decode: s.hw_decode, mic: s.mic, mic_device: s.mic_device.clone(), yuv444: s.yuv444, hdr: s.hdr, zero_copy: Some(self.video.zero_copy_flag()), screen_mode, scale_percent, bitrate_follows_codec: s.codec().is_none() && s.bitrate_kbps == s.suggested_bitrate() };
         // Decoded YUV frames go straight to the GPU renderer: no CPU colour conversion.
         let generation = self.video.reset(s.fps, !s.min_latency);
         let (view, sink_ctx) = (self.video.clone(), ctx.clone());
@@ -1066,7 +1096,7 @@ impl eframe::App for GuiApp {
             let scene = match self.screen {
                 _ if host_mode => Scene::Home,
                 Screen::Home => Scene::Home,
-                Screen::Pairing { .. } | Screen::Connecting { .. } => Scene::Centered,
+                Screen::Pairing { .. } | Screen::Connecting { .. } | Screen::ChooseScreenMode { .. } => Scene::Centered,
                 _ => Scene::Side,
             };
             self.look.paint_backdrop(ui.painter(), full, scene);
@@ -2030,6 +2060,11 @@ impl GuiApp {
         let t = self.look.t();
         let title_size = if w < 480.0 { 32.0 } else { 40.0 };
         let mut cancel = false;
+        let mut picked: Option<moon_proto::screen::ScreenMode> = None;
+        let copy_size = match &self.screen {
+            Screen::ChooseScreenMode { host, .. } => self.host_main_screen(host),
+            _ => None,
+        };
         let mut dialog_h = self.dialog_h;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut dui, |ui| {
             let frame = egui::Frame::new()
@@ -2083,13 +2118,47 @@ impl GuiApp {
                             ui.add_space(18.0);
                             waiting(ui, "Démarrage de la session sur l'hôte…");
                         }
+                        Screen::ChooseScreenMode { host, .. } => {
+                            use moon_proto::screen::ScreenMode;
+                            th::eyebrow(ui, "Écrans de l'hôte", th::ACCENT);
+                            th::text(ui, format!("Comment utiliser l'écran de {} ?", host.name), th::display(title_size), th::TEXT);
+                            ui.add_space(12.0);
+                            let copy = match copy_size {
+                                Some((w, h)) => format!("Vous voyez l'écran de l'hôte tel quel, à sa résolution ({w}x{h})."),
+                                None => "Vous voyez l'écran de l'hôte tel quel, à sa résolution.".to_string(),
+                            };
+                            let choices = [
+                                (ScreenMode::Simple, "Simple écran", "Seul l'écran 2moon est utilisé. Les écrans de l'hôte s'éteignent pendant la session."),
+                                (ScreenMode::Double, "Double écran", "L'écran 2moon s'ajoute à côté de ceux de l'hôte."),
+                                (ScreenMode::Copy, "Recopie", copy.as_str()),
+                            ];
+                            let w = ui.available_width();
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for (mode, label, note) in choices {
+                                if th::choice(ui, w, false, label, Some(note)).clicked() {
+                                    picked = Some(mode);
+                                }
+                            }
+                            ui.add_space(6.0);
+                            th::text(ui, format!("Modifiable ensuite dans le menu des écrans ({}+E).", crate::window::SHORTCUT_LABEL), th::body(13.0), th::MUTED);
+                            ui.add_space(12.0);
+                            ui.allocate_ui_with_layout(vec2(ui.available_width(), 48.0), Layout::right_to_left(Align::Center), |ui| {
+                                cancel = th::button(ui, th::Btn::Outline, None, "Annuler", None, true).clicked();
+                            });
+                        }
                         _ => {}
                     }
                 });
             dialog_h = frame.response.rect.height();
         });
         self.dialog_h = dialog_h;
-        if cancel {
+        if let (Some(mode), Screen::ChooseScreenMode { host, app_id }) = (picked, &self.screen) {
+            let (host, app_id) = (host.clone(), *app_id);
+            self.settings.display_modes.insert(host.key(), mode);
+            self.settings.save(&self.store);
+            let ctx = ui.ctx().clone();
+            self.launch(&ctx, host, app_id);
+        } else if cancel {
             self.screen = Screen::Home;
         }
     }
@@ -2422,7 +2491,14 @@ impl GuiApp {
         let Some(st) = self.stream.as_ref() else { return };
         let rx = self.display_request(ctx, None);
         let s = &self.settings;
-        let choice = crate::display_menu::StreamChoice { match_screen: s.match_screen, fullscreen: st.fullscreen, ratio: s.ratio.clone(), width: s.width, height: s.height, fps: s.fps, yuv444: s.yuv444, hdr: s.hdr };
+        // The mode selector: only for a host that has screens.
+        let has_screens = self.status.lock().unwrap().get(&st.host.key()).and_then(|i| i.info.as_ref()?.physical_screens).is_some_and(|n| n > 0);
+        let screen_mode = match self.host_launch_mode(&st.host) {
+            crate::display_menu::LaunchMode::Use(m) if has_screens => Some(m),
+            _ => None,
+        };
+        let copy_size = self.host_main_screen(&st.host);
+        let choice = crate::display_menu::StreamChoice { match_screen: s.match_screen, fullscreen: st.fullscreen, ratio: s.ratio.clone(), width: s.width, height: s.height, fps: s.fps, yuv444: s.yuv444, hdr: s.hdr, screen_mode, copy_size };
         let here = crate::screens::this_screen(crate::screens::current(ctx), false).map(|(_, p)| p);
         self.display_menu = Some(crate::display_menu::DisplayMenu::new(st.host.name.clone(), rx, choice, here));
     }
@@ -2476,6 +2552,11 @@ impl GuiApp {
                 if let (Some(sv), Some(st)) = (saved, self.stream.as_ref()) {
                     self.settings.display_layouts.insert(st.host.key(), sv);
                 }
+                if let (Some(c), Some(st)) = (&stream, self.stream.as_ref()) {
+                    if let Some(m) = c.screen_mode {
+                        self.settings.display_modes.insert(st.host.key(), m);
+                    }
+                }
                 if let Some(c) = &stream {
                     let s = &mut self.settings;
                     // The bitrate follows when it was the advised one.
@@ -2522,6 +2603,10 @@ impl GuiApp {
     /// host has made its 2moon screen (a few seconds after the stream starts). With
     /// nothing saved, the 2moon screen becomes a secondary screen beside the real ones.
     fn restore_display_layout(&self, ctx: &egui::Context, h: &HostRef) {
+        // Simple and Copy: no real screen beside the 2moon one to arrange.
+        if matches!(self.host_launch_mode(h), crate::display_menu::LaunchMode::Use(m) if m != moon_proto::screen::ScreenMode::Double) {
+            return;
+        }
         let saved = self.settings.display_layouts.get(&h.key()).cloned();
         let c = client_for(&self.store, h);
         let ctx = ctx.clone();

@@ -326,8 +326,9 @@ fn open_duplication(want: &str) -> Result<(Duplication, String, f64)> {
                     continue;
                 }
                 let r = desc.DesktopCoordinates;
-                *CAPTURED_RECT.lock().unwrap() = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
                 let d = duplicate(&adapter, &out.cast::<IDXGIOutput1>()?, (r.left, r.top)).with_context(|| format!("cannot capture {name}"))?;
+                // Only now: the mouse keeps aiming at the display really captured.
+                *CAPTURED_RECT.lock().unwrap() = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
                 return Ok((d, name.clone(), refresh_rate(&desc.DeviceName)));
             }
         }

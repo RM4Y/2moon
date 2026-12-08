@@ -323,11 +323,20 @@ fn server_info(host: &Host, ctx: &Ctx, paired: bool) -> xml::Response {
         .field("PairStatus", (ctx.https && paired) as u8)
         .field("currentgame", session.as_ref().map(|s| s.app_id).unwrap_or(0))
         .field("state", if session.is_some() { "MOON_SERVER_BUSY" } else { "MOON_SERVER_FREE" });
+    // 2moon clients: the host's real screens, so they can ask Simple / Double / Copy.
+    let native = host.native_resolution_available() && host.settings.get().native_resolution;
+    let screens = if ctx.https && paired && native { tokio::task::block_in_place(crate::display::physical::snapshot) } else { None };
+    let r = screens.map(|p| crate::display::physical::moon_fields(&p)).unwrap_or_default().into_iter().fold(r, |r, (k, v)| r.field(k, v));
     // 2moon remote access: the code is only given to paired clients.
     match host.remote_id().filter(|_| ctx.https && paired) {
         Some(id) => r.field("MoonRemoteId", id),
         None => r,
     }
+}
+
+/// `2moonScreen` of a launch: simple, double or copy.
+fn screen_mode_param(q: &HashMap<String, String>) -> Option<moon_proto::screen::ScreenMode> {
+    q.get("2moonScreen").and_then(|v| moon_proto::screen::ScreenMode::parse(v))
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -433,7 +442,7 @@ fn launch(host: &Host, q: &HashMap<String, String>, ctx: &Ctx, resume: bool) -> 
         ss_ping_payload: rand_alnum16(),
         control_connect_data: rand::random(),
         rtsp_encrypted,
-        mirror_host_screen: q.get("2moonMirror").is_some_and(|v| v == "1"),
+        screen_mode: screen_mode_param(&q),
     };
     // 2moon clients: their screen's scale, so the virtual display matches it.
     crate::display::set_client_scale(q.get("2moonScale").and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -493,5 +502,20 @@ mod host_header_tests {
         assert_eq!(host_header_name("fd00::1").as_deref(), Some("fd00::1"));
         assert_eq!(host_header_name("a<b>:1"), None);
         assert_eq!(host_header_name(""), None);
+    }
+}
+
+#[cfg(test)]
+mod screen_param_tests {
+    use super::screen_mode_param;
+    use moon_proto::screen::ScreenMode;
+    use std::collections::HashMap;
+
+    #[test]
+    fn launch_parses_screen() {
+        let q = |v: Option<&str>| v.map(|v| HashMap::from([("2moonScreen".to_string(), v.to_string())])).unwrap_or_default();
+        assert_eq!(screen_mode_param(&q(Some("copy"))), Some(ScreenMode::Copy));
+        assert_eq!(screen_mode_param(&q(None)), None);
+        assert_eq!(screen_mode_param(&q(Some("bidon"))), None);
     }
 }

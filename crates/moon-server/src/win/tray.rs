@@ -258,16 +258,19 @@ fn quit_for_good() {
             .and_then(|m| m.open_service(super::service::SERVICE_NAME, ServiceAccess::STOP))
             .and_then(|s| s.stop().map(|_| ()));
         match stopped {
-            Ok(()) => info!("service stop requested from the notification area icon"),
+            Ok(()) => {
+                // The service now asks this host to stop cleanly (see service::watch_stop).
+                info!("service stop requested from the notification area icon");
+                remove_icon();
+                return;
+            }
             Err(e) => warn!("cannot stop the service: {e}"),
         }
     }
     end();
 }
 
-/// Remove the icon, then end the host. Under the service, the service starts a new
-/// host a second later: this is the restart.
-fn end() {
+fn remove_icon() {
     TRAY.with(|cell| {
         if let Some(t) = cell.borrow().as_ref() {
             unsafe {
@@ -275,8 +278,18 @@ fn end() {
             }
         }
     });
+}
+
+/// Remove the icon, then end the host cleanly (microphone and displays put back).
+/// Under the service, the service starts a new host a second later: this is the restart.
+fn end() {
+    remove_icon();
     info!("quit from the notification area icon");
-    std::process::exit(0);
+    let host = TRAY.with(|cell| cell.borrow().as_ref().map(|t| t.host.clone()));
+    match host {
+        Some(h) => super::service::clean_exit(&h),
+        None => std::process::exit(0),
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
